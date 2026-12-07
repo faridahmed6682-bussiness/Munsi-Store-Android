@@ -24,7 +24,7 @@ import {
 import { Product, Shop, OrderItem, PaymentMethod, Route, Order, ReturnedOrderItem } from '../types';
 import { AddShopModal } from './AddShopModal';
 import { OfflineProductImage } from './OfflineProductImage';
-import { getBusinessInfo, parseBanglaNumber } from '../lib/storage';
+import { getBusinessInfo, parseBanglaNumber, normalizeBanglaDigits, openExternalLinkSafe } from '../lib/storage';
 import { ProductImageLightboxModal } from './ProductImageLightboxModal';
 
 interface OrderBookingViewProps {
@@ -184,32 +184,36 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
   const handleOneClickWhatsAppLastOrder = (ord: any) => {
     if (!ord) return;
     const biz = getBusinessInfo();
+    const orderDateLabel = ord.orderDate
+      ? new Date(ord.orderDate).toLocaleString('en-GB')
+      : new Date().toLocaleString('en-GB');
+    const paidAmt = Number(ord.paidAmount) || 0;
+    const dueAmt = Number(ord.dueAmount) || 0;
+    const discAmt = Number(ord.discountAmount) || 0;
     const lines = [
       `*${biz.banglaName} - সেলস অর্ডার মেমো*`,
       ord.memoNumber ? `মেমো নং: ${ord.memoNumber}` : '',
-      `তারিখ: ${new Date().toLocaleString('en-GB')}`,
+      `তারিখ: ${orderDateLabel}`,
       `---------------------------------`,
       `দোকান/ক্রেতা: ${ord.shopName}`,
-      `মোবাইল: ${ord.shopPhone}`,
-      `ঠিকানা: ${ord.shopAddress}`,
+      `মোবাইল: ${ord.shopPhone || '—'}`,
+      `ঠিকানা: ${ord.shopAddress || '—'}`,
       `---------------------------------`,
       `পণ্যসমূহ:`,
-      ...ord.items.map(
+      ...(ord.items || []).map(
         (it: any, idx: number) =>
           `${idx + 1}. ${it.productName} - ${it.quantity} ${it.unit} @ ৳${it.unitPrice} = ৳${it.lineTotal}`
       ),
       `---------------------------------`,
-      `*মোট: ৳${ord.netTotal}*`,
-      `অগ্রিম: `,
-      `বাঁকী: `,
+      discAmt > 0 ? `ছাড়: -৳${discAmt}` : '',
+      `*মোট বিল: ৳${ord.netTotal}*`,
+      `অগ্রিম / জমা: ৳${paidAmt}`,
+      `বাঁকী: ৳${dueAmt}`,
     ].filter(Boolean);
 
     const text = encodeURIComponent(lines.join('\n'));
-    const rawPhone = ord.shopPhone || '';
-    const banglaToEng = rawPhone.replace(/[০-৯]/g, (d: string) =>
-      '০১২৩৪৫৬৭৮৯'.indexOf(d).toString()
-    );
-    const digitsOnly = banglaToEng.replace(/[^0-9]/g, '');
+    const rawPhone = normalizeBanglaDigits(ord.shopPhone || '');
+    const digitsOnly = rawPhone.replace(/[^0-9]/g, '');
     const cleanPhone = !digitsOnly
       ? ''
       : digitsOnly.startsWith('880')
@@ -221,7 +225,7 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
     const url = cleanPhone
       ? `https://wa.me/${cleanPhone}?text=${text}`
       : `https://wa.me/?text=${text}`;
-    window.open(url, '_blank');
+    openExternalLinkSafe(url);
   };
 
   // Distinct routes derived from shops and the dynamic routes prop
@@ -249,7 +253,7 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
 
   // Filtered shops
   const filteredShops = useMemo(() => {
-    const q = (shopSearch || '').trim().toLowerCase();
+    const q = normalizeBanglaDigits(shopSearch || '').trim().toLowerCase();
     const selRoute = routeFilter.trim();
     return shops.filter((s) => {
       if (!s) return false;
@@ -259,7 +263,7 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
         q === '' ||
         (s.name || '').toLowerCase().includes(q) ||
         (s.ownerName || '').toLowerCase().includes(q) ||
-        (s.phone || '').includes(q) ||
+        normalizeBanglaDigits(s.phone || '').includes(q) ||
         (s.address || '').toLowerCase().includes(q);
       return matchRoute && matchText;
     });
@@ -621,7 +625,7 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
 
   // Filtered products
   const filteredProducts = useMemo(() => {
-    const q = (productSearch || '').trim().toLowerCase();
+    const q = normalizeBanglaDigits(productSearch || '').trim().toLowerCase();
     return products.filter((p) => {
       if (!p) return false;
       const matchCat = selectedCategory === 'all' || p.category === selectedCategory;
@@ -629,7 +633,7 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
         q === '' ||
         (p.name || '').toLowerCase().includes(q) ||
         (p.banglaName || '').toLowerCase().includes(q) ||
-        (p.sku || '').toLowerCase().includes(q);
+        normalizeBanglaDigits(p.sku || '').toLowerCase().includes(q);
       return matchCat && matchText;
     });
   }, [products, selectedCategory, productSearch]);
@@ -847,14 +851,14 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
     }
   };
 
-  const handleSubmitOrder = () => {
+  const handleSubmitOrder = (): boolean => {
     if (!selectedShop) {
       showBookingError('দয়া করে প্রথমে একটি দোকান সিলেক্ট করুন');
-      return;
+      return false;
     }
     if (cartItems.length === 0) {
       showBookingError('অর্ডার কার্টে অন্তত একটি পণ্য যোগ করুন');
-      return;
+      return false;
     }
 
     if (editingOrder) {
@@ -895,7 +899,7 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
       if (onUpdateOrder) {
         onUpdateOrder(updatedOrder);
       }
-      return;
+      return true;
     }
 
     const memoNumber = `MS-${Date.now().toString().slice(-6)}`;
@@ -928,6 +932,7 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
     setDiscountPercent(0);
     setPaidAmountInput('');
     setOrderNotes('');
+    return true;
   };
 
   return (
@@ -2114,8 +2119,9 @@ export const OrderBookingView: React.FC<OrderBookingViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    handleSubmitOrder();
-                    setIsCartDrawerOpen(false);
+                    if (handleSubmitOrder()) {
+                      setIsCartDrawerOpen(false);
+                    }
                   }}
                   className={`w-full py-3 text-white rounded-2xl font-black text-sm shadow-lg hover:shadow-xl transition-all flex items-center justify-center gap-2 cursor-pointer ${
                     editingOrder

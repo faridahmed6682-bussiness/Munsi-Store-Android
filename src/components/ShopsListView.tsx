@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { Shop, PaymentMethod, Route, Order, DueCollectionRecord } from '../types';
 import { AddShopModal } from './AddShopModal';
-import { getBusinessInfo, parseBanglaNumber } from '../lib/storage';
+import { getBusinessInfo, parseBanglaNumber, toLocalDateISO, normalizeBanglaDigits, openExternalLinkSafe } from '../lib/storage';
 import { printShopsBatch } from '../lib/printService';
 
 interface ShopsListViewProps {
@@ -83,6 +83,7 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
   const [collectAmount, setCollectAmount] = useState('');
   const [collectMethod, setCollectMethod] = useState<PaymentMethod>('CASH');
   const [collectNotes, setCollectNotes] = useState('');
+  const [collectError, setCollectError] = useState<string | null>(null);
 
   // Tool #4: Shop Ledger / Khata Statement Modal
   const [ledgerShop, setLedgerShop] = useState<Shop | null>(null);
@@ -122,7 +123,7 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
     const url = cleanPhone
       ? `https://wa.me/${cleanPhone}?text=${text}`
       : `https://wa.me/?text=${text}`;
-    window.open(url, '_blank');
+    openExternalLinkSafe(url);
   };
 
   // Distinct routes (configured routes + routes on existing shops)
@@ -141,22 +142,25 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
 
   const baseMatchedShops = useMemo(() => {
     const q = (search || '').trim().toLowerCase();
+    const qNorm = normalizeBanglaDigits(q);
     const selRoute = selectedRoute.trim();
     return shops.filter((s) => {
       if (!s) return false;
       const sRoute = (s.routeArea || '').trim();
       const matchRoute = selectedRoute === 'all' || sRoute === selRoute;
+      const rawPhone = s.phone || '';
       const matchText =
         q === '' ||
         (s.name || '').toLowerCase().includes(q) ||
         (s.ownerName || '').toLowerCase().includes(q) ||
-        (s.phone || '').includes(q) ||
+        rawPhone.includes(q) ||
+        normalizeBanglaDigits(rawPhone).includes(qNorm) ||
         (s.address || '').toLowerCase().includes(q) ||
         sRoute.toLowerCase().includes(q);
 
       let matchDate = true;
       if (dateFilter) {
-        const shopDateStr = s.createdAt ? s.createdAt.split('T')[0] : (s.lastVisitDate || '');
+        const shopDateStr = s.createdAt ? toLocalDateISO(s.createdAt) : (s.lastVisitDate || '');
         matchDate = shopDateStr === dateFilter;
       }
       return matchRoute && matchText && matchDate;
@@ -186,15 +190,31 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
     return shops.reduce((sum, s) => sum + (Number(s.previousDue) || 0), 0);
   }, [shops]);
 
+  const liveCollectingShop = useMemo(
+    () => (collectingShop ? shops.find((s) => s.id === collectingShop.id) || collectingShop : null),
+    [collectingShop, shops]
+  );
+
   const handleDueSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!collectingShop) return;
-    const amount = parseBanglaNumber(collectAmount, 0);
+    if (!liveCollectingShop) return;
+    const amount = +(parseBanglaNumber(collectAmount, 0)).toFixed(2);
     if (isNaN(amount) || amount <= 0) {
+      setCollectError('সঠিক টাকার অংক লিখুন');
+      return;
+    }
+    const maxDue = Math.max(0, Number(liveCollectingShop.previousDue) || 0);
+    if (maxDue <= 0) {
+      setCollectError('এই দোকানে কোনো বকেয়া বাকি নেই (৳০)');
+      return;
+    }
+    if (amount > maxDue) {
+      setCollectError(`মোট বকেয়া ৳${maxDue.toLocaleString()}-এর চেয়ে বেশি টাকা আদায় করা যাবে না`);
       return;
     }
 
-    onRecordDuePayment(collectingShop.id, amount, collectMethod, collectNotes);
+    setCollectError(null);
+    onRecordDuePayment(liveCollectingShop.id, amount, collectMethod, collectNotes);
     setCollectingShop(null);
     setCollectAmount('');
     setCollectNotes('');
@@ -635,39 +655,53 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
       {/* Tool #4: Shop Ledger / Khata Statement Modal */}
       {ledgerShop && (() => {
         const currentShop = shops.find((s) => s.id === ledgerShop.id) || ledgerShop;
+        const normalizedShopName = currentShop.name.trim().toLowerCase();
         const shopOrders = orders.filter(
           (o) =>
             o.deliveryStatus !== 'CANCELLED' &&
-            (o.shopId === currentShop.id ||
-              o.shopName.trim().toLowerCase() === currentShop.name.trim().toLowerCase())
+            (o.shopId
+              ? o.shopId === currentShop.id
+              : (o.shopName || '').trim().toLowerCase() === normalizedShopName)
         );
+        const deliveredShopOrders = shopOrders.filter((o) => o.deliveryStatus === 'DELIVERED');
         const shopCollections = dueCollections.filter(
           (c) =>
-            c.shopId === currentShop.id ||
-            c.shopName.trim().toLowerCase() === currentShop.name.trim().toLowerCase()
+            c.shopId
+              ? c.shopId === currentShop.id
+              : (c.shopName || '').trim().toLowerCase() === normalizedShopName
         );
 
-        const totalOrderedBilled = shopOrders.reduce((s, o) => s + (o.netTotal || 0), 0);
-        const totalOrderCashPaid = shopOrders.reduce(
-          (s, o) => s + (o.deliveryStatus === 'DELIVERED' ? o.paidAmount || 0 : 0),
+        const totalOrderedBilled = deliveredShopOrders.reduce(
+          (s, o) => s + Math.max(0, (Number(o.netTotal) || 0) - (Number(o.returnAmount) || 0)),
           0
         );
-        const totalSeparateDueCollected = shopCollections.reduce((s, c) => s + (c.amount || 0), 0);
+        const totalOrderCashPaid = deliveredShopOrders.reduce(
+          (s, o) => s + (Number(o.paidAmount) || 0),
+          0
+        );
+        const totalSeparateDueCollected = shopCollections.reduce((s, c) => s + (Number(c.amount) || 0), 0);
         const totalPaidAll = totalOrderCashPaid + totalSeparateDueCollected;
+        const currentShopDue = Number(currentShop.previousDue) || 0;
+        const netFromHistory = +(totalOrderedBilled - totalPaidAll).toFixed(2);
+        const ledgerAdjustment = +(currentShopDue - netFromHistory).toFixed(2);
+        const hasLedgerAdjustment = Math.abs(ledgerAdjustment) >= 1;
 
         const ledgerEntries = [
-          ...shopOrders.map((o) => ({
-            id: o.id,
-            date: o.orderDate,
-            type: 'ORDER' as const,
-            title: `মেমো #${o.memoNumber}`,
-            subtitle: `${o.items.length} পদ পণ্য (${
-              o.deliveryStatus === 'DELIVERED' ? 'ডেলিভারি সম্পন্ন' : 'অপেক্ষমান'
-            })`,
-            billAmount: o.netTotal,
-            paidAmount: o.deliveryStatus === 'DELIVERED' ? o.paidAmount : 0,
-            dueAdded: o.deliveryStatus === 'DELIVERED' ? o.dueAmount : 0,
-          })),
+          ...shopOrders.map((o) => {
+            const netAfterReturn = Math.max(0, (Number(o.netTotal) || 0) - (Number(o.returnAmount) || 0));
+            return {
+              id: o.id,
+              date: o.orderDate,
+              type: 'ORDER' as const,
+              title: `মেমো #${o.memoNumber}`,
+              subtitle: `${o.items.length} পদ পণ্য (${
+                o.deliveryStatus === 'DELIVERED' ? 'ডেলিভারি সম্পন্ন' : 'অপেক্ষমান (বিলে যুক্ত নয়)'
+              })${(o.returnAmount || 0) > 0 ? ` • রিটার্ন বাদ: ৳${o.returnAmount}` : ''}`,
+              billAmount: netAfterReturn,
+              paidAmount: o.deliveryStatus === 'DELIVERED' ? o.paidAmount : 0,
+              dueAdded: o.deliveryStatus === 'DELIVERED' ? o.dueAmount : 0,
+            };
+          }),
           ...shopCollections.map((c) => ({
             id: c.id,
             date: c.date,
@@ -688,9 +722,16 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
             `দোকান: *${currentShop.name}* (${currentShop.ownerName})`,
             `রুট: ${currentShop.routeArea} | মোবাইল: ${currentShop.phone}`,
             `---------------------------------`,
-            `মোট অর্ডার বিল (${shopOrders.length}টি মেমো): ৳${totalOrderedBilled.toLocaleString()}`,
+            `মোট ডেলিভারি বিল (${deliveredShopOrders.length}টি মেমো): ৳${totalOrderedBilled.toLocaleString()}`,
             `মোট জমা/পরিশোধ: ৳${totalPaidAll.toLocaleString()}`,
-            `*বর্তমান মোট বকেয়া: ৳${(Number(currentShop.previousDue) || 0).toLocaleString()}*`,
+            ...(hasLedgerAdjustment
+              ? [
+                  `${ledgerAdjustment > 0 ? 'পূর্বের জের / ওপেনিং বকেয়া' : 'এডমিন রিসেট / বকেয়া সমন্বয়'}: ${
+                    ledgerAdjustment > 0 ? '+' : '-'
+                  }৳${Math.abs(ledgerAdjustment).toLocaleString()}`,
+                ]
+              : []),
+            `*বর্তমান মোট বকেয়া: ৳${currentShopDue.toLocaleString()}*`,
             `---------------------------------`,
             `সাম্প্রতিক লেনদেন:`,
             ...ledgerEntries.slice(0, 8).map(
@@ -707,7 +748,7 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
           const url = cleanPhone
             ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(lines.join('\n'))}`
             : `https://wa.me/?text=${encodeURIComponent(lines.join('\n'))}`;
-          window.open(url, '_blank');
+          openExternalLinkSafe(url);
         };
 
         return (
@@ -740,7 +781,7 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
                 {/* Summary KPI Cards */}
                 <div className="grid grid-cols-3 gap-2.5">
                   <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-3">
-                    <span className="text-[10px] text-neutral-500 block">মোট অর্ডার বিল ({shopOrders.length}টি)</span>
+                    <span className="text-[10px] text-neutral-500 block">মোট অর্ডার বিল ({deliveredShopOrders.length}টি ডেলিভারি)</span>
                     <span className="text-base font-black text-neutral-900 font-mono">
                       ৳{totalOrderedBilled.toLocaleString()}
                     </span>
@@ -754,10 +795,24 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
                   <div className="bg-rose-50 border border-rose-200 rounded-xl p-3">
                     <span className="text-[10px] text-rose-800 block">বর্তমান নিট বকেয়া</span>
                     <span className="text-base font-black text-rose-700 font-mono">
-                      ৳{(Number(currentShop.previousDue) || 0).toLocaleString()}
+                      ৳{currentShopDue.toLocaleString()}
                     </span>
                   </div>
                 </div>
+
+                {(hasLedgerAdjustment || currentShop.dueResetAt) && (
+                  <div className="px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold">
+                    <span>
+                      {ledgerAdjustment > 0
+                        ? 'পূর্বের জের / ওপেনিং বকেয়া (সিস্টেমের আগের হিসাব বা ম্যানুয়াল সমন্বয়):'
+                        : 'এডমিন কর্তৃক বকেয়া সমন্বয় / রিসেট:'}
+                    </span>
+                    <span className="font-mono font-black">
+                      {ledgerAdjustment >= 0 ? '+' : '-'}৳{Math.abs(ledgerAdjustment).toLocaleString()}
+                      {currentShop.dueResetAt ? ` (রিসেট: ${new Date(currentShop.dueResetAt).toLocaleDateString('en-GB')})` : ''}
+                    </span>
+                  </div>
+                )}
 
                 {/* Quick Actions inside Ledger */}
                 <div className="flex flex-wrap items-center justify-between gap-2 bg-neutral-50 p-3 rounded-2xl border border-neutral-200">
@@ -844,20 +899,25 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
       })()}
 
       {/* Due Collection Modal */}
-      {collectingShop && (
+      {liveCollectingShop && (
         <div className="fixed inset-0 z-50 bg-neutral-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-in fade-in">
           <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-neutral-200">
             <h3 className="font-bold text-base text-neutral-900 mb-1">বকেয়া টাকা জমা / আদায়</h3>
-            <p className="text-xs text-neutral-500 mb-3">{collectingShop.name}</p>
+            <p className="text-xs text-neutral-500 mb-3">{liveCollectingShop.name}</p>
 
             <div className="bg-rose-50 p-2.5 rounded-xl border border-rose-200 mb-3 text-xs flex justify-between items-center">
               <span className="text-neutral-600 font-medium">বর্তমান মোট বকেয়া:</span>
               <span className="font-bold text-rose-700 text-sm">
-                ৳{(Number(collectingShop.previousDue) || 0).toLocaleString()}
+                ৳{(Number(liveCollectingShop.previousDue) || 0).toLocaleString()}
               </span>
             </div>
 
             <form onSubmit={handleDueSubmit} className="space-y-3 text-xs">
+              {collectError && (
+                <div className="p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-bold text-[11px]">
+                  {collectError}
+                </div>
+              )}
               <div>
                 <label className="font-bold text-neutral-700 block mb-1">আদায়কৃত টাকার পরিমাণ (৳) *</label>
                 <input
@@ -865,7 +925,10 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
                   inputMode="decimal"
                   required
                   value={collectAmount}
-                  onChange={(e) => setCollectAmount(e.target.value)}
+                  onChange={(e) => {
+                    setCollectAmount(e.target.value);
+                    if (collectError) setCollectError(null);
+                  }}
                   placeholder="যেমন: ২০০০"
                   className="w-full p-2.5 border border-neutral-300 rounded-xl text-sm font-bold text-neutral-900"
                 />
@@ -905,7 +968,10 @@ export const ShopsListView: React.FC<ShopsListViewProps> = ({
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setCollectingShop(null)}
+                  onClick={() => {
+                    setCollectingShop(null);
+                    setCollectError(null);
+                  }}
                   className="px-4 py-2 text-neutral-600 hover:bg-neutral-100 rounded-xl font-semibold"
                 >
                   বাতিল

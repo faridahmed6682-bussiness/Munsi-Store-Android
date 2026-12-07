@@ -86,7 +86,9 @@ import {
   getUnitPackSizeDefaults,
   saveUnitPackSizeDefaults,
   DEFAULT_UNIT_PACK_SIZES,
-  getLocalDateISO
+  getLocalDateISO,
+  toLocalDateISO,
+  normalizeBanglaDigits
 } from '../lib/storage';
 import { uploadImageToCloudStorage, isCloudStorageUrl } from '../lib/cloudStorage';
 import { getIndexedDBStats, clearAllIndexedDBData, saveProductImageToIndexedDB } from '../lib/indexedDb';
@@ -309,13 +311,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const filteredDueCollections = useMemo(() => {
     const q = dueSearchQuery.trim().toLowerCase();
+    const qNorm = normalizeBanglaDigits(q);
     const now = new Date();
     const todayStr = getLocalDateISO(now);
     const yesterday = new Date(now);
     yesterday.setDate(yesterday.getDate() - 1);
     const yesterdayStr = getLocalDateISO(yesterday);
     const sevenDaysAgo = new Date(now);
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
+    sevenDaysAgo.setHours(0, 0, 0, 0);
     const monthStartStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
 
     const shopMap = new Map<string, Shop>();
@@ -328,27 +332,30 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     let list = (dueCollections || []).filter((c) => {
       if (!c) return false;
       const cDate = c.date ? String(c.date) : '';
+      const localColDay = toLocalDateISO(cDate);
       if (q) {
         const matchesShop = (c.shopName || '').toLowerCase().includes(q);
         const matchesNotes = (c.notes || '').toLowerCase().includes(q);
         const matchesMethod = (c.paymentMethod || '').toLowerCase().includes(q);
-        const matchesAmount = String(c.amount || '').includes(q);
-        const matchesDate = cDate.includes(q);
+        const matchesAmount =
+          String(c.amount || '').includes(q) ||
+          normalizeBanglaDigits(String(c.amount || '')).includes(qNorm);
+        const matchesDate = cDate.includes(q) || localColDay.includes(qNorm);
         if (!matchesShop && !matchesNotes && !matchesMethod && !matchesAmount && !matchesDate) {
           return false;
         }
       }
 
       if (dueDateFilter === 'TODAY') {
-        if (!cDate.startsWith(todayStr)) return false;
+        if (localColDay !== todayStr) return false;
       } else if (dueDateFilter === 'YESTERDAY') {
-        if (!cDate.startsWith(yesterdayStr)) return false;
+        if (localColDay !== yesterdayStr) return false;
       } else if (dueDateFilter === 'WEEK') {
         if (!cDate) return false;
         const parsedTime = new Date(cDate).getTime();
         if (isNaN(parsedTime) || parsedTime < sevenDaysAgo.getTime()) return false;
       } else if (dueDateFilter === 'MONTH') {
-        if (!cDate || cDate < monthStartStr) return false;
+        if (!localColDay || localColDay < monthStartStr) return false;
       }
 
       if (dueMethodFilter !== 'ALL') {
@@ -426,6 +433,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const filteredShopsForDue = useMemo(() => {
     const q = shopDueSearch.trim().toLowerCase();
+    const qNorm = normalizeBanglaDigits(q);
     return shops
       .filter((s) => {
         const due = Number(s.previousDue) || 0;
@@ -435,9 +443,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         if (q) {
           const matchesName = (s.name || '').toLowerCase().includes(q);
           const matchesOwner = (s.ownerName || '').toLowerCase().includes(q);
-          const matchesPhone = (s.phone || '').includes(q);
+          const matchesPhone = (s.phone || '').includes(q) || normalizeBanglaDigits(s.phone || '').includes(qNorm);
           const matchesRoute = (s.routeArea || '').toLowerCase().includes(q);
-          const matchesDue = String(due).includes(q);
+          const matchesDue = String(due).includes(qNorm);
           if (!matchesName && !matchesOwner && !matchesPhone && !matchesRoute && !matchesDue) {
             return false;
           }
@@ -596,44 +604,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       const kb = Math.max(1, Math.round((compressedDataUrl.length * 0.75) / 1024));
       const targetId = editingProduct?.id || draftProductIdRef.current || `prod-${Date.now()}`;
       draftProductIdRef.current = targetId;
+      pendingImageUploadRef.current = null;
 
-      await saveProductImageToIndexedDB(targetId, compressedDataUrl).catch(() => {});
-
-      // Set image preview IMMEDIATELY so the user is never stuck on "প্রসেসিং হচ্ছে..."
+      // Set image preview IMMEDIATELY without mutating IndexedDB/disk until user actually saves
       setProdImageUrl(compressedDataUrl);
       setIsUploadingImage(false);
-      showToast(`ছবি সফলভাবে প্রস্তুত! সাইজ মাত্র ${kb} KB (ডাটা সাশ্রয়ী)`, 'success');
-
-      // Non-blocking background cloud upload tracked via ref so Save can await or patch safely
-      const uploadPromise = uploadImageToCloudStorage(compressedDataUrl, 'products', targetId)
-        .then((cloudUrl) => {
-          if (isCloudStorageUrl(cloudUrl)) {
-            if (
-              pendingImageUploadRef.current &&
-              pendingImageUploadRef.current.productId === targetId &&
-              pendingImageUploadRef.current.dataUrl === compressedDataUrl
-            ) {
-              pendingImageUploadRef.current.resolvedUrl = cloudUrl;
-            }
-            if (isProductModalOpenRef.current && draftProductIdRef.current === targetId) {
-              setProdImageUrl((prev) => (prev === compressedDataUrl ? cloudUrl : prev));
-              showToast('ছবি সার্ভারে আপলোড সম্পন্ন! (লিংক সংরক্ষিত)', 'success');
-            } else {
-              const latestSaved = getProducts().find((p) => p.id === targetId);
-              if (latestSaved && latestSaved.imageUrl === compressedDataUrl) {
-                onUpdateProduct({ ...latestSaved, imageUrl: cloudUrl });
-              }
-            }
-          }
-          return cloudUrl;
-        })
-        .catch(() => compressedDataUrl);
-
-      pendingImageUploadRef.current = {
-        productId: targetId,
-        dataUrl: compressedDataUrl,
-        promise: uploadPromise,
-      };
+      showToast(`ছবি সফলভাবে প্রস্তুত! সাইজ মাত্র ${kb} KB (সংরক্ষণ করতে নিচে সেভ বাটনে চাপুন)`, 'success');
     } catch (err: any) {
       showToast(err?.message || 'ছবি প্রসেস করতে সমস্যা হয়েছে', 'error');
       setIsUploadingImage(false);
@@ -854,15 +830,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const profitAnalytics = useMemo(() => {
     const validOrders = (orders || []).filter((o) => {
       if (!o || o.deliveryStatus === 'CANCELLED') return false;
-      const oDate = o.orderDate ? String(o.orderDate) : '';
-      if (profitPeriod === 'TODAY') return oDate.startsWith(todayIsoDate);
+      const oDate = o.orderDate ? toLocalDateISO(String(o.orderDate)) : '';
+      if (profitPeriod === 'TODAY') return oDate === todayIsoDate;
       if (profitPeriod === 'MONTH') return oDate.startsWith(currentYearMonth);
       return true;
     });
 
     const periodExpenses = (dailyExpenses || []).filter((e) => {
       if (!e) return false;
-      const eDate = e.date ? String(e.date) : '';
+      const eDate = e.date ? toLocalDateISO(String(e.date)) : '';
       if (profitPeriod === 'TODAY') return eDate === todayIsoDate;
       if (profitPeriod === 'MONTH') return eDate.startsWith(currentYearMonth);
       return true;
@@ -991,7 +967,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
     const monthOrders = (orders || []).filter((o) => {
       if (!o || o.deliveryStatus === 'CANCELLED') return false;
-      const oDate = o.orderDate ? String(o.orderDate) : '';
+      const oDate = o.orderDate ? toLocalDateISO(String(o.orderDate)) : '';
       return oDate.startsWith(currentYearMonth);
     });
 
@@ -1243,23 +1219,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
     const submittingProdId = editingProduct?.id || draftProductIdRef.current || `prod-${Date.now()}`;
     let finalImageUrl = prodImageUrl.trim();
-    const pendingUpload = pendingImageUploadRef.current;
-    if (
-      finalImageUrl.startsWith('data:') &&
-      pendingUpload &&
-      pendingUpload.productId === submittingProdId &&
-      pendingUpload.dataUrl === finalImageUrl
-    ) {
-      if (pendingUpload.resolvedUrl && isCloudStorageUrl(pendingUpload.resolvedUrl)) {
-        finalImageUrl = pendingUpload.resolvedUrl;
-      } else if (typeof navigator === 'undefined' || navigator.onLine) {
-        const uploadedUrl = await Promise.race([
-          pendingUpload.promise.catch(() => ''),
-          new Promise<string>((resolve) => setTimeout(() => resolve(''), 2500)),
-        ]);
-        if (isCloudStorageUrl(uploadedUrl)) {
-          finalImageUrl = uploadedUrl;
-        }
+    if (finalImageUrl.startsWith('data:') && (typeof navigator === 'undefined' || navigator.onLine)) {
+      const uploadedUrl = await Promise.race([
+        uploadImageToCloudStorage(finalImageUrl, 'products', submittingProdId).catch(() => ''),
+        new Promise<string>((resolve) => setTimeout(() => resolve(''), 4000)),
+      ]);
+      if (isCloudStorageUrl(uploadedUrl)) {
+        finalImageUrl = uploadedUrl;
       }
     }
 
@@ -1373,7 +1339,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     setProdBanglaName(prod.banglaName || '');
     setProdSku(prod.sku || '');
     setProdCategory(prod.category || (categories[0]?.banglaName || 'তেল ও ঘি'));
-    setProdSupplier(prod.supplier || (availableSuppliers[0] || ''));
+    setProdSupplier(prod.supplier || '');
     setShowQuickAddSupplier(false);
     setQuickSupplierName('');
     setProdUnit(prod.unit || 'কার্টুন');
@@ -4349,7 +4315,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         const cashTotal = (dueCollections || []).filter((c) => c && c.paymentMethod === 'CASH').reduce((sum, c) => sum + (Number(c?.amount) || 0), 0);
         const digitalTotal = (dueCollections || []).filter((c) => c && c.paymentMethod !== 'CASH').reduce((sum, c) => sum + (Number(c?.amount) || 0), 0);
         const todayStr = getLocalDateISO();
-        const todayTotal = (dueCollections || []).filter((c) => c && c.date && String(c.date).startsWith(todayStr)).reduce((sum, c) => sum + (Number(c?.amount) || 0), 0);
+        const todayTotal = (dueCollections || [])
+          .filter((c) => c && c.date && toLocalDateISO(c.date) === todayStr)
+          .reduce((sum, c) => sum + (Number(c?.amount) || 0), 0);
 
         // Shop Dues calculations
         const totalMarketDue = shops.reduce((sum, s) => sum + (Number(s.previousDue) || 0), 0);
@@ -5269,7 +5237,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 type="button"
                 onClick={() => {
                   const snapData = generateFullBackupObject(orders, products, shops, categories, routes, {
-                    dueCollections: [],
+                    dueCollections,
                     dailyExpenses,
                     authorizedEmails,
                     businessInfo: bizInfo,
@@ -5319,7 +5287,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          const dateStr = snap.timestamp.split('T')[0];
+                          const dateStr = toLocalDateISO(snap.timestamp) || getLocalDateISO();
                           downloadJSONFile(snap.data, `Munsi_Snapshot_${dateStr}_${idx + 1}.json`);
                           showToast('স্ন্যাপশট ফাইল ডাউনলোড হয়েছে', 'info');
                         }}
@@ -5849,7 +5817,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </h3>
               <button
                 type="button"
-                onClick={() => setIsProductModalOpen(false)}
+                onClick={() => {
+                  isProductModalOpenRef.current = false;
+                  pendingImageUploadRef.current = null;
+                  setIsProductModalOpen(false);
+                  setEditingProduct(null);
+                }}
                 className="p-1.5 rounded-xl text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100"
               >
                 <X className="w-5 h-5" />
@@ -6323,7 +6296,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div className="px-4 sm:px-5 py-3 border-t border-neutral-200 bg-neutral-50 flex items-center justify-end gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setIsProductModalOpen(false)}
+                  onClick={() => {
+                    isProductModalOpenRef.current = false;
+                    pendingImageUploadRef.current = null;
+                    setIsProductModalOpen(false);
+                    setEditingProduct(null);
+                  }}
                   className="px-4 py-2.5 rounded-xl text-xs font-bold text-neutral-600 hover:bg-neutral-200/70"
                 >
                   বাতিল

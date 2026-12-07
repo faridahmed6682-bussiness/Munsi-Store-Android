@@ -1178,16 +1178,22 @@ export default function App() {
     notes?: string
   ) => {
     try {
+      const cleanAmount = +(Number(amount) || 0).toFixed(2);
+      if (isNaN(cleanAmount) || cleanAmount <= 0) {
+        showToast('সঠিক টাকার অংক লিখুন', 'error');
+        return;
+      }
       const nowIso = new Date().toISOString();
       const nowMs = Date.now();
       const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      const localRecord = recordDuePayment(shopId, amount, method, notes);
+      const localRecord = recordDuePayment(shopId, cleanAmount, method, notes);
 
       // Use freshly updated shop from storage (which already had previousDue reduced by amount)
       const targetShop = getShops().find((s) => s.id === shopId);
       const collectionRecord: DueCollectionRecord = {
         ...localRecord,
         shopName: targetShop?.name || localRecord.shopName || 'শপ',
+        remainingDueAfter: targetShop ? Math.max(0, Number(targetShop.previousDue) || 0) : (localRecord.remainingDueAfter || 0),
         collectedBy: userProfile?.displayName || (activeSimulatedRole === 'dsr' ? 'ডিএসআর হাবিব' : activeSimulatedRole === 'admin' ? 'এডমিন' : 'সেলস এজেন্ট'),
         collectedByUid: userProfile?.uid,
         collectorRole: activeSimulatedRole,
@@ -1212,7 +1218,7 @@ export default function App() {
           _isOfflinePending: isCurrentlyOffline,
         };
         saveShop(updatedShop);
-        applyShopDueDeltaInCloud(shopId, -amount)
+        applyShopDueDeltaInCloud(shopId, -cleanAmount)
           .then((cloudShop) => {
             if (!cloudShop) {
               return saveShopToCloud(updatedShop);
@@ -1844,16 +1850,23 @@ export default function App() {
     });
   };
 
-  // Due Collection Record Delete Handler (reverses collected amount back to shop due)
+  // Due Collection Record Delete Handler (reverses collected amount back to shop due unless already reset after collection)
   const executeDeleteDueCollection = (id: string) => {
     const target = getDueCollections().find((c) => c.id === id) || dueCollections.find((c) => c.id === id);
+    let skippedDueReset = false;
     if (target && target.shopId && target.shopId !== 'shop-direct-customer' && Number(target.amount || 0) > 0) {
       const refundAmount = Number(target.amount || 0);
       const targetShop = getShops().find((s) => s.id === target.shopId) || shops.find((s) => s.id === target.shopId);
-      const nowIso = new Date().toISOString();
-      const nowMs = Date.now();
-      const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (targetShop) {
+      const resetMs = targetShop?.dueResetAt ? new Date(targetShop.dueResetAt).getTime() : 0;
+      const colMs = new Date(target.date || target.updatedAt || 0).getTime();
+      const wasBeforeReset = resetMs > 0 && Number.isFinite(colMs) && colMs <= resetMs;
+
+      if (wasBeforeReset) {
+        skippedDueReset = true;
+      } else if (targetShop) {
+        const nowIso = new Date().toISOString();
+        const nowMs = Date.now();
+        const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
         const updatedShop: Shop = {
           ...targetShop,
           previousDue: Math.max(0, +(Number(targetShop.previousDue || 0) + refundAmount).toFixed(2)),
@@ -1876,7 +1889,12 @@ export default function App() {
     deleteDueCollection(id);
     deleteDueCollectionFromCloud(id).catch(() => {});
     reloadData();
-    showToast('বকেয়া আদায়ের রেকর্ড মুছে দোকানের বকেয়া সমন্বয় করা হয়েছে', 'info');
+    showToast(
+      skippedDueReset
+        ? 'পুরনো রেকর্ড মুছে ফেলা হয়েছে (দোকানের বকেয়া আগেই রিসেট থাকায় বকেয়া যোগ করা হয়নি)'
+        : 'বকেয়া আদায়ের রেকর্ড মুছে দোকানের বকেয়া সমন্বয় করা হয়েছে',
+      'info'
+    );
   };
 
   const handleDeleteDueCollection = (id: string, skipConfirm = false) => {
@@ -1908,15 +1926,21 @@ export default function App() {
       message: `আপনি কি নিশ্চিতভাবে নির্বাচিত ${count}টি বকেয়া আদায়ের রেকর্ড একসাথে ডিলিট করতে চান? ডিলিট করলে আদায়কৃত টাকা সংশ্লিষ্ট দোকানের বকেয়ায় সমন্বয় হয়ে রেকর্ডগুলো ক্লাউড ও ডিভাইস থেকে স্থায়ীভাবে মুছে যাবে।`,
       confirmButtonText: `হ্যাঁ, ${count}টি রেকর্ড বাল্ক ডিলিট করুন`,
       onConfirm: async () => {
+        const latestShops = getShops();
         const refundByShop = new Map<string, number>();
         for (const col of targetCollections) {
           if (col.shopId && col.shopId !== 'shop-direct-customer' && Number(col.amount || 0) > 0) {
-            refundByShop.set(col.shopId, (refundByShop.get(col.shopId) || 0) + Number(col.amount || 0));
+            const targetShop = latestShops.find((s) => s.id === col.shopId);
+            const resetMs = targetShop?.dueResetAt ? new Date(targetShop.dueResetAt).getTime() : 0;
+            const colMs = new Date(col.date || col.updatedAt || 0).getTime();
+            const wasBeforeReset = resetMs > 0 && Number.isFinite(colMs) && colMs <= resetMs;
+            if (!wasBeforeReset) {
+              refundByShop.set(col.shopId, (refundByShop.get(col.shopId) || 0) + Number(col.amount || 0));
+            }
           }
         }
 
         if (refundByShop.size > 0) {
-          const latestShops = getShops();
           const nowIso = new Date().toISOString();
           const nowMs = Date.now();
           const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
@@ -1967,9 +1991,10 @@ export default function App() {
     notes?: string,
     returnAmount?: number,
     returnReason?: string,
-    returnedItems?: ReturnedOrderItem[]
+    returnedItems?: ReturnedOrderItem[],
+    settlementChannel?: PaymentMethod
   ) => {
-    const ord = orders.find((o) => o.id === orderId);
+    const ord = getOrders().find((o) => o.id === orderId) || orders.find((o) => o.id === orderId);
     if (!ord) return;
 
     const prevOrderDueApplied = ord.deliveryStatus === 'DELIVERED' ? ord.dueAmount || 0 : 0;
@@ -2069,9 +2094,15 @@ export default function App() {
     const updatedOrder: Order = {
       ...ord,
       deliveryStatus: 'DELIVERED',
+      deliveredAt: ord.deliveredAt || nowIso,
       paidAmount,
       dueAmount,
       paymentMethod,
+      settlementChannel:
+        settlementChannel ||
+        (paymentMethod === 'BKASH' || paymentMethod === 'NAGAD' || paymentMethod === 'CASH'
+          ? paymentMethod
+          : ord.settlementChannel || 'CASH'),
       returnAmount: returnAmount !== undefined ? returnAmount : ord.returnAmount,
       returnReason: returnReason !== undefined ? returnReason : ord.returnReason,
       returnedItems: effectiveReturnedItems,
@@ -2106,7 +2137,7 @@ export default function App() {
 
   // Delivery status update
   const handleUpdateDeliveryStatus = (orderId: string, status: Order['deliveryStatus']) => {
-    const ord = orders.find((o) => o.id === orderId);
+    const ord = getOrders().find((o) => o.id === orderId) || orders.find((o) => o.id === orderId);
     if (!ord) return;
 
     const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
@@ -2189,6 +2220,8 @@ export default function App() {
       const resetOrder: Order = {
         ...ord,
         deliveryStatus: status,
+        deliveredAt: undefined,
+        settlementChannel: undefined,
         paidAmount: 0,
         dueAmount: 0,
         returnAmount: 0,
@@ -2207,6 +2240,7 @@ export default function App() {
       const nextOrder: Order = {
         ...ord,
         deliveryStatus: status,
+        deliveredAt: status === 'DELIVERED' ? (ord.deliveredAt || nowIso) : ord.deliveredAt,
         updatedAt: nowIso,
         updatedAtMs: nowMs,
         _isOfflinePending: isCurrentlyOffline,
@@ -2402,6 +2436,11 @@ export default function App() {
   // Delete Order Handler (Admin, with Permission Prompt)
   const executeDeleteOrder = (orderId: string) => {
     const target = getOrders().find((o) => o.id === orderId) || orders.find((o) => o.id === orderId);
+    const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+
+    // 1. Reverse shop due if the deleted order had applied due when delivered
     if (
       target &&
       target.deliveryStatus === 'DELIVERED' &&
@@ -2411,10 +2450,7 @@ export default function App() {
     ) {
       const targetShop = getShops().find((s) => s.id === target.shopId) || shops.find((s) => s.id === target.shopId);
       if (targetShop) {
-        const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
         const dueReversal = -(target.dueAmount || 0);
-        const nowIso = new Date().toISOString();
-        const nowMs = Date.now();
         const updatedShop: Shop = {
           ...targetShop,
           previousDue: Math.max(0, +(Number(targetShop.previousDue || 0) + dueReversal).toFixed(2)),
@@ -2434,6 +2470,78 @@ export default function App() {
         setShops((prev) => prev.map((s) => (s.id === updatedShop.id ? updatedShop : s)));
       }
     }
+
+    // 2. Restore unreturned inventory stock back to warehouse when deleting a non-cancelled order
+    if (target && target.deliveryStatus !== 'CANCELLED' && Array.isArray(target.items) && target.items.length > 0) {
+      const latestProducts = getProducts();
+      const restoreMap = new Map<string, number>();
+
+      for (const item of target.items) {
+        const prod = latestProducts.find(
+          (p) =>
+            p.id === item.productId ||
+            p.banglaName === item.productName ||
+            p.name === item.productName
+        );
+        if (prod) {
+          const rawQty = (Number(item.quantity) || 0) + (Number(item.tradeOfferQty) || 0);
+          const deductedBase = calcStockDeductionInBaseUnit(prod, rawQty, item.unit);
+          if (deductedBase > 0) {
+            restoreMap.set(prod.id, (restoreMap.get(prod.id) || 0) + deductedBase);
+          }
+        }
+      }
+
+      // Subtract non-damaged returned items that were already restored upon delivery settlement
+      if (target.deliveryStatus === 'DELIVERED' && Array.isArray(target.returnedItems)) {
+        for (const ret of target.returnedItems) {
+          if (ret.quantity > 0 && ret.actionNote !== 'ড্যামেজ / নষ্ট') {
+            const prod = latestProducts.find(
+              (p) =>
+                p.id === ret.productId ||
+                p.banglaName === ret.productName ||
+                p.name === ret.productName
+            );
+            if (prod) {
+              const alreadyRestored = calcStockDeductionInBaseUnit(prod, ret.quantity, ret.unit);
+              if (alreadyRestored > 0) {
+                const prevAmt = restoreMap.get(prod.id) || 0;
+                restoreMap.set(prod.id, Math.max(0, +(prevAmt - alreadyRestored).toFixed(2)));
+              }
+            }
+          }
+        }
+      }
+
+      const updatedProdsMap = new Map<string, Product>();
+      restoreMap.forEach((restoreQty, prodId) => {
+        if (restoreQty <= 0.0001) return;
+        const prod = latestProducts.find((p) => p.id === prodId);
+        if (!prod) return;
+        adjustProductStock(prod.id, restoreQty);
+        const updatedProd: Product = {
+          ...prod,
+          stock: Math.max(0, +(Number(prod.stock || 0) + restoreQty).toFixed(2)),
+          updatedAt: nowIso,
+          updatedAtMs: nowMs,
+          _isOfflinePending: isCurrentlyOffline,
+        };
+        saveProduct(updatedProd);
+        applyProductStockDeltaInCloud(prod.id, restoreQty)
+          .then((cloudProd) => {
+            if (!cloudProd) {
+              return saveProductToCloud(updatedProd);
+            }
+            setProducts((prev) => prev.map((p) => (p.id === prod.id ? cloudProd : p)));
+          })
+          .catch(() => {});
+        updatedProdsMap.set(prodId, updatedProd);
+      });
+      if (updatedProdsMap.size > 0) {
+        setProducts((prev) => prev.map((p) => updatedProdsMap.get(p.id) || p));
+      }
+    }
+
     deleteOrder(orderId);
     deleteOrderFromCloud(orderId).catch(() => {});
     smartDeleteOrder(orderId).catch(() => {});
@@ -2442,7 +2550,7 @@ export default function App() {
       setIsMemoOpen(false);
       setSelectedMemoOrder(null);
     }
-    showToast(`মেমো ${target?.memoNumber ? `#${target.memoNumber}` : ''} সফলভাবে ডিলিট করা হয়েছে`, 'info');
+    showToast(`মেমো ${target?.memoNumber ? `#${target.memoNumber}` : ''} ডিলিট ও স্টক/বকেয়া সমন্বয় হয়েছে`, 'info');
   };
 
   const handleDeleteOrder = (orderId: string, skipConfirm = false) => {
@@ -2595,9 +2703,8 @@ export default function App() {
       onConfirm: async () => {
         const updated = resetAllShopDuesLocal();
         setShops(updated);
-        for (const s of updated) {
-          saveShopToCloud(s).catch(() => {});
-        }
+        const allIds = updated.map((s) => s.id);
+        await resetBatchShopDuesInCloud(allIds, updated).catch(() => {});
         reloadData();
         showToast('সকল দোকানের বকেয়া সফলভাবে ৳০ (রিসেট) করা হয়েছে!', 'success');
       },

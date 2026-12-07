@@ -250,6 +250,36 @@ async function writeFirestoreCatalogViaPatch(catalogKey: string, items: any): Pr
   }
 }
 
+async function writeFirestoreProductImageDocViaPatch(
+  imageKey: string,
+  dataUrl: string,
+  mimeType: string
+): Promise<void> {
+  if (!fbConfig.projectId || !fbConfig.firestoreDatabaseId || !fbConfig.apiKey) return;
+  if (isServerFirestoreWriteQuotaExhausted()) return;
+  if (!imageKey || !dataUrl || dataUrl.length > 750000) return;
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${fbConfig.projectId}/databases/${fbConfig.firestoreDatabaseId}/documents`;
+  try {
+    const res = await fetch(`${baseUrl}/productImages/${encodeURIComponent(imageKey)}?key=${fbConfig.apiKey}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fields: {
+          imageKey: { stringValue: imageKey },
+          dataUrl: { stringValue: dataUrl },
+          mimeType: { stringValue: mimeType || 'image/webp' },
+          updatedAt: { stringValue: new Date().toISOString() },
+        },
+      }),
+    });
+    if (res.status === 429) {
+      serverFirestoreWriteQuotaExhaustedDate = new Date().toISOString().split('T')[0];
+    }
+  } catch {
+    // ignore background image doc sync error
+  }
+}
+
 // Server-side Persistent Database Mirror (Protects against Firebase Free Tier Daily Quota exhaustion)
 const DB_MIRROR_FILE = path.join(process.cwd(), '.server_database_mirror.json');
 const SNAPSHOTS_FILE = path.join(process.cwd(), '.server_backup_snapshots.json');
@@ -723,6 +753,71 @@ async function startServer() {
     maxAge: '1y',
     immutable: true,
   }));
+  // Auto-recover missing upload images from Firestore productImages / mirror before returning 404
+  app.get('/uploads/:filename', async (req, res) => {
+    try {
+      const rawName = path.basename(String(req.params.filename || ''));
+      const match = rawName.match(/^([a-zA-Z0-9_-]+)\.(webp|png|jpe?g)$/i);
+      if (!match) {
+        return res.status(404).end();
+      }
+      const safeFileName = rawName;
+      const stem = match[1];
+      const diskPath = path.join(UPLOADS_DIR, safeFileName);
+      if (fs.existsSync(diskPath)) {
+        return res.sendFile(diskPath);
+      }
+
+      let recoveredDataUrl = '';
+      const imgDoc = await readFirestoreDocViaPatch(`productImages/${stem}`).catch(() => null);
+      if (imgDoc && typeof imgDoc.dataUrl === 'string' && imgDoc.dataUrl.startsWith('data:')) {
+        recoveredDataUrl = imgDoc.dataUrl;
+      }
+
+      if (!recoveredDataUrl && Array.isArray(serverDbMirror.products)) {
+        const matchedProd = serverDbMirror.products.find(
+          (p: any) =>
+            p &&
+            typeof p.imageUrl === 'string' &&
+            p.imageUrl.startsWith('data:') &&
+            String(p.id || '').replace(/[^a-zA-Z0-9_-]/g, '_') === stem
+        );
+        if (matchedProd?.imageUrl) {
+          recoveredDataUrl = matchedProd.imageUrl;
+        }
+      }
+
+      if (!recoveredDataUrl) {
+        const prodDoc = await readFirestoreDocViaPatch(`products/${stem}`).catch(() => null);
+        if (prodDoc && typeof prodDoc.imageUrl === 'string' && prodDoc.imageUrl.startsWith('data:')) {
+          recoveredDataUrl = prodDoc.imageUrl;
+        }
+      }
+
+      const dataMatch = recoveredDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+      if (dataMatch) {
+        const recoveredMime = dataMatch[1].toLowerCase().includes('svg') ? 'image/webp' : dataMatch[1];
+        const buf = Buffer.from(dataMatch[2], 'base64');
+        if (buf.length > 0) {
+          try {
+            if (!fs.existsSync(UPLOADS_DIR)) {
+              fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+            }
+            fs.writeFileSync(diskPath, buf);
+          } catch {
+            // ignore disk write failure, still serve bytes
+          }
+          res.setHeader('Content-Type', recoveredMime);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          return res.send(buf);
+        }
+      }
+    } catch {
+      // fall through to 404
+    }
+    return res.status(404).end();
+  });
   // Never fall through to SPA index.html for missing upload images
   app.use('/uploads', (_req, res) => {
     res.status(404).end();
@@ -869,6 +964,7 @@ async function startServer() {
       const targetPath = path.join(UPLOADS_DIR, finalFileName);
 
       fs.writeFileSync(targetPath, Buffer.from(base64Data, 'base64'));
+      writeFirestoreProductImageDocViaPatch(safeId, dataUrl, mimeType).catch(() => {});
       const publicUrl = `/uploads/${finalFileName}?v=${Date.now()}`;
       return res.json({ success: true, url: publicUrl });
     } catch (err: any) {
@@ -1013,20 +1109,45 @@ async function startServer() {
       const handleArraySync = (col: keyof ServerDatabaseMirror, incoming: any[], idField = 'id') => {
         const colKey = String(col);
         if (replaceAll) {
-          const incomingIds = new Set(incoming.map((x) => String(x?.[idField] || '')).filter(Boolean));
+          const skipTombDiff = Boolean(body.skipTombstoneDiff);
+          const colTombs = serverDbMirror.tombstones?.[colKey] || {};
+          const filteredIncoming = skipTombDiff
+            ? incoming.filter((item) => {
+                const key = item?.[idField] ? String(item[idField]) : '';
+                if (!key) return false;
+                const delMs = Number(colTombs[key] || 0);
+                if (!delMs) return true;
+                return getItemTimestampMs(item) > delMs;
+              })
+            : incoming;
+
+          const incomingIds = new Set(filteredIncoming.map((x) => String(x?.[idField] || '')).filter(Boolean));
           const removedIds = ((serverDbMirror[col] as any[]) || [])
             .map((x) => String(x?.[idField] || ''))
             .filter((id) => id && !incomingIds.has(id));
-          if (removedIds.length > 0 && !body.skipTombstoneDiff) {
+          if (removedIds.length > 0 && !skipTombDiff) {
             recordMirrorTombstones(colKey, removedIds, nowMs);
           }
-          clearMirrorTombstones(colKey, Array.from(incomingIds));
+          if (!skipTombDiff) {
+            clearMirrorTombstones(colKey, Array.from(incomingIds));
+          } else {
+            const explicitlyNewerIds = filteredIncoming
+              .filter((item) => {
+                const key = String(item?.[idField] || '');
+                const delMs = Number(colTombs[key] || 0);
+                return delMs > 0 && getItemTimestampMs(item) > delMs;
+              })
+              .map((item) => String(item[idField]));
+            if (explicitlyNewerIds.length > 0) {
+              clearMirrorTombstones(colKey, explicitlyNewerIds);
+            }
+          }
 
           if (col === 'products') {
             const oldProdMap = new Map(
               (serverDbMirror.products || []).map((p: any) => [String(p?.id || ''), sanitizeMirrorItem(p)])
             );
-            serverDbMirror.products = incoming.map((rawP: any) => {
+            serverDbMirror.products = filteredIncoming.map((rawP: any) => {
               const p = sanitizeMirrorItem(rawP);
               if (p && p.id && oldProdMap.has(String(p.id))) {
                 const prev = oldProdMap.get(String(p.id));
@@ -1039,16 +1160,16 @@ async function startServer() {
               }
               return p;
             });
-          } else if (col === 'authorizedEmails' && incoming.length > 0) {
+          } else if (col === 'authorizedEmails' && filteredIncoming.length > 0) {
             serverDbMirror.authorizedEmails = mergeArrayById(
-              incoming,
+              filteredIncoming,
               serverDbMirror.authorizedEmails.filter(
                 (x: any) => String(x?.email || '').toLowerCase() === 'foridahmed6682@gmail.com'
               ),
               'email'
             );
           } else {
-            (serverDbMirror[col] as any[]) = incoming;
+            (serverDbMirror[col] as any[]) = filteredIncoming;
           }
           touchedCatalogs.add(colKey);
           changed = true;

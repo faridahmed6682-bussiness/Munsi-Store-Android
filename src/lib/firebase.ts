@@ -832,9 +832,16 @@ export async function upsertItemInFirebaseCatalog(catalogKey: string, item: any,
     return rest;
   };
   const localList = getLocalCatalogFallback(catalogKey).map(stripEphemeral);
-  const current = localList.length > 0 ? [...localList] : (await readFirestoreCatalogDirect<any>(catalogKey)).map(stripEphemeral);
+  const rawCurrent = localList.length > 0 ? [...localList] : (await readFirestoreCatalogDirect<any>(catalogKey)).map(stripEphemeral);
   const cleanItem = stripEphemeral(item);
   const keyVal = String(cleanItem[idField]).toLowerCase();
+  const deletedSet = getCombinedDeletedIds(catalogKey);
+  const current = rawCurrent.filter((x) => {
+    const k = x?.[idField] ? String(x[idField]) : '';
+    if (!k) return false;
+    if (k.toLowerCase() === keyVal) return true;
+    return !deletedSet.has(k) && !isEntityPendingDelete(k);
+  });
   const idx = current.findIndex((x) => x && String(x[idField]).toLowerCase() === keyVal);
   if (idx >= 0) {
     current[idx] = { ...current[idx], ...cleanItem };
@@ -1623,13 +1630,22 @@ export function subscribeToCloudShops(onData: (shops: Shop[]) => void) {
     if (!mirror?._fromLiveMirror && currentLocal.length > 0 && !extraShops.length) {
       return;
     }
+    if (mirror?.tombstones) {
+      absorbMirrorTombstones(mirror.tombstones);
+    }
     const deletedIds = getCombinedDeletedIds('shops');
     const mirrorShops: Shop[] = filterOutTombstonedItems(
       'shops',
       Array.isArray(mirror?.shops) ? mirror.shops : []
     );
-    const combinedRemote = mergeLocalAndCloud(mirrorShops, extraShops, deletedIds, 'id', false);
-    const merged = mergeLocalAndCloud(currentLocal, combinedRemote, deletedIds, 'id', false);
+    const hasColTombstones = Boolean(mirror?.tombstones?.shops && Object.keys(mirror.tombstones.shops).length > 0);
+    const isAuthoritative = Boolean(
+      mirror?._fromLiveMirror &&
+        extraShops.length === 0 &&
+        (mirrorShops.length > 0 || hasColTombstones)
+    );
+    const combinedRemote = mergeLocalAndCloud(mirrorShops, extraShops, deletedIds, 'id', isAuthoritative);
+    const merged = mergeLocalAndCloud(currentLocal, combinedRemote, deletedIds, 'id', isAuthoritative);
     saveShops(merged);
     onData(merged);
   };
@@ -1725,13 +1741,22 @@ export function subscribeToCloudProducts(onData: (products: Product[]) => void) 
     if (!mirror?._fromLiveMirror && currentLocal.length > 0 && !extraProducts.length) {
       return;
     }
+    if (mirror?.tombstones) {
+      absorbMirrorTombstones(mirror.tombstones);
+    }
     const deletedIds = getCombinedDeletedIds('products');
     const mirrorProducts: Product[] = filterOutTombstonedItems(
       'products',
       Array.isArray(mirror?.products) ? mirror.products : []
     );
-    const combinedRemote = mergeLocalAndCloud(mirrorProducts, extraProducts, deletedIds, 'id', false);
-    const merged = mergeLocalAndCloud(currentLocal, combinedRemote, deletedIds, 'id', false);
+    const hasColTombstones = Boolean(mirror?.tombstones?.products && Object.keys(mirror.tombstones.products).length > 0);
+    const isAuthoritative = Boolean(
+      mirror?._fromLiveMirror &&
+        extraProducts.length === 0 &&
+        (mirrorProducts.length > 0 || hasColTombstones)
+    );
+    const combinedRemote = mergeLocalAndCloud(mirrorProducts, extraProducts, deletedIds, 'id', isAuthoritative);
+    const merged = mergeLocalAndCloud(currentLocal, combinedRemote, deletedIds, 'id', isAuthoritative);
     saveProducts(merged);
     onData(merged);
   };
@@ -1827,13 +1852,22 @@ export function subscribeToCloudOrders(onData: (orders: Order[]) => void) {
     if (!mirror?._fromLiveMirror && currentLocal.length > 0 && !extraOrders.length) {
       return;
     }
+    if (mirror?.tombstones) {
+      absorbMirrorTombstones(mirror.tombstones);
+    }
     const deletedIds = getCombinedDeletedIds('orders');
     const mirrorOrders: Order[] = filterOutTombstonedItems(
       'orders',
       Array.isArray(mirror?.orders) ? mirror.orders : []
     );
-    const combinedRemote = mergeLocalAndCloud(mirrorOrders, extraOrders, deletedIds, 'id', false);
-    const merged = mergeLocalAndCloud(currentLocal, combinedRemote, deletedIds, 'id', false).sort(
+    const hasColTombstones = Boolean(mirror?.tombstones?.orders && Object.keys(mirror.tombstones.orders).length > 0);
+    const isAuthoritative = Boolean(
+      mirror?._fromLiveMirror &&
+        extraOrders.length === 0 &&
+        (mirrorOrders.length > 0 || hasColTombstones)
+    );
+    const combinedRemote = mergeLocalAndCloud(mirrorOrders, extraOrders, deletedIds, 'id', isAuthoritative);
+    const merged = mergeLocalAndCloud(currentLocal, combinedRemote, deletedIds, 'id', isAuthoritative).sort(
       (a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime()
     );
     saveOrders(merged);
@@ -2101,6 +2135,9 @@ export function subscribeToCloudCategories(onData: (categories: Category[]) => v
   const pollFirebaseDirect = async () => {
     if (isRestoreCooldownActive()) return;
     const mirror = await fetchServerDatabaseMirror();
+    if (mirror?.tombstones) {
+      absorbMirrorTombstones(mirror.tombstones);
+    }
     const mirrorCats: Category[] = filterOutTombstonedItems(
       'categories',
       Array.isArray(mirror?.categories) ? mirror.categories : []
@@ -2109,11 +2146,15 @@ export function subscribeToCloudCategories(onData: (categories: Category[]) => v
       ? []
       : filterOutTombstonedItems('categories', await readFirestoreCatalogDirect<Category>('categories'));
     const deletedIds = getCombinedDeletedIds('categories');
-    const combinedRemote = mergeLocalAndCloud(mirrorCats, directCats, deletedIds, 'id', false);
-    const merged = mergeLocalAndCloud(getCategories(), combinedRemote, deletedIds, 'id', false).filter(
+    const hasColTombstones = Boolean(mirror?.tombstones?.categories && Object.keys(mirror.tombstones.categories).length > 0);
+    const isAuthoritative = Boolean(
+      directCats.length > 0 || (mirror?._fromLiveMirror && (mirrorCats.length > 0 || hasColTombstones))
+    );
+    const combinedRemote = mergeLocalAndCloud(mirrorCats, directCats, deletedIds, 'id', isAuthoritative);
+    const merged = mergeLocalAndCloud(getCategories(), combinedRemote, deletedIds, 'id', isAuthoritative).filter(
       (c) => c && !deletedIds.has(c.id)
     );
-    if (merged.length > 0) {
+    if (merged.length > 0 || hasColTombstones) {
       saveCategories(merged);
       onData(merged);
     }
@@ -2234,6 +2275,9 @@ export function subscribeToCloudRoutes(onData: (routes: Route[]) => void) {
   const pollFirebaseDirect = async () => {
     if (isRestoreCooldownActive()) return;
     const mirror = await fetchServerDatabaseMirror();
+    if (mirror?.tombstones) {
+      absorbMirrorTombstones(mirror.tombstones);
+    }
     const mirrorRoutes: Route[] = filterOutTombstonedItems(
       'routes',
       Array.isArray(mirror?.routes) ? mirror.routes : []
@@ -2242,13 +2286,17 @@ export function subscribeToCloudRoutes(onData: (routes: Route[]) => void) {
       ? []
       : filterOutTombstonedItems('routes', await readFirestoreCatalogDirect<Route>('routes'));
     const deletedIds = getCombinedDeletedIds('routes');
-    const combinedRemote = mergeLocalAndCloud(mirrorRoutes, directRoutes, deletedIds, 'id', false);
+    const hasColTombstones = Boolean(mirror?.tombstones?.routes && Object.keys(mirror.tombstones.routes).length > 0);
+    const isAuthoritative = Boolean(
+      directRoutes.length > 0 || (mirror?._fromLiveMirror && (mirrorRoutes.length > 0 || hasColTombstones))
+    );
+    const combinedRemote = mergeLocalAndCloud(mirrorRoutes, directRoutes, deletedIds, 'id', isAuthoritative);
     const merged = deduplicateRoutes(
-      mergeLocalAndCloud(getRoutes(), combinedRemote, deletedIds, 'id', false).filter(
+      mergeLocalAndCloud(getRoutes(), combinedRemote, deletedIds, 'id', isAuthoritative).filter(
         (r) => r && !deletedIds.has(r.id)
       )
     );
-    if (merged.length > 0) {
+    if (merged.length > 0 || hasColTombstones) {
       saveRoutes(merged);
       onData(merged);
     }

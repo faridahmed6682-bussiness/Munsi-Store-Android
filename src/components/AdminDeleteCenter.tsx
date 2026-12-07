@@ -195,7 +195,12 @@ export const AdminDeleteCenter: React.FC<AdminDeleteCenterProps> = ({
               id: o.id,
               title: `মেমো #${o.memoNumber || o.id || 'N/A'} — ${o.shopName || 'দোকান'}`,
               subtitle: `তারিখ: ${dateStr} • মোট বিল: ৳${bill.toLocaleString()} • আইটেম: ${itemsLen}টি`,
-              badge: o.deliveryStatus === 'DELIVERED' ? 'ডেলিভার্ড' : 'অপেক্ষমান',
+              badge:
+                o.deliveryStatus === 'DELIVERED'
+                  ? 'ডেলিভার্ড'
+                  : o.deliveryStatus === 'CANCELLED'
+                  ? 'বাতিল'
+                  : 'অপেক্ষমান',
             };
           });
       case 'categories':
@@ -478,8 +483,8 @@ export const AdminDeleteCenter: React.FC<AdminDeleteCenterProps> = ({
     {
       key: 'shop_dues',
       title: 'দোকানের বকেয়া (Dues)',
-      count: shops.filter((s) => (s.previousDue || 0) > 0).length,
-      unitLabel: `টি দোকানে বকেয়া (মোট: ৳${shops.reduce((sum, s) => sum + (s.previousDue || 0), 0).toLocaleString()})`,
+      count: shops.filter((s) => (Number(s.previousDue) || 0) > 0).length,
+      unitLabel: `টি দোকানে বকেয়া (মোট: ৳${shops.reduce((sum, s) => sum + (Number(s.previousDue) || 0), 0).toLocaleString()})`,
       icon: <DollarSign className="w-5 h-5 text-amber-600" />,
       onBulkDelete: onResetAllShopDues,
       bulkBtnText: '১-ক্লিকে সব বকেয়া ৳০ করুন',

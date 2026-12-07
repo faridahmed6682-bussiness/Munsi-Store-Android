@@ -87,6 +87,7 @@ export interface Shop {
   category: string;
   notes?: string;
   lastVisitDate?: string;
+  dueResetAt?: string;
   createdByUid?: string;
   lat?: number;
   lng?: number;
@@ -239,6 +240,8 @@ export interface Order {
   returnAmount?: number;
   returnReason?: string;
   returnedItems?: ReturnedOrderItem[];
+  deliveredAt?: string;
+  settlementChannel?: PaymentMethod;
   updatedAt?: string;
   updatedAtMs?: number;
   _isOfflinePending?: boolean;
@@ -254,6 +257,7 @@ export interface DueCollectionRecord {
   collectedByUid?: string;
   collectorRole?: UserRole;
   paymentMethod: PaymentMethod;
+  remainingDueAfter?: number;
   notes?: string;
   updatedAt?: string;
   updatedAtMs?: number;

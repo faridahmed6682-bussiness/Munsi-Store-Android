@@ -1491,6 +1491,28 @@ export function getLocalDateISO(date: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function toLocalDateISO(dateInput?: string | Date | number | null): string {
+  if (!dateInput) return '';
+  if (typeof dateInput === 'string') {
+    const trimmed = dateInput.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  }
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (isNaN(d.getTime())) return '';
+  return getLocalDateISO(d);
+}
+
+export function openExternalLinkSafe(url: string): void {
+  if (typeof document === 'undefined' || !url) return;
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
 export function normalizeBanglaDigits(input: string | number | undefined | null): string {
   if (input === undefined || input === null) return '';
   return String(input).replace(/[০-৯]/g, (d) => '০১২৩৪৫৬৭৮৯'.indexOf(d).toString());
@@ -1635,9 +1657,11 @@ export function getDueCollections(): DueCollectionRecord[] {
 }
 
 export function recordDuePayment(shopId: string, amount: number, paymentMethod: any, notes?: string): DueCollectionRecord {
+  const updatedShop = updateShopDue(shopId, -amount);
   const shops = getShops();
-  const shop = shops.find((s) => s.id === shopId);
+  const shop = updatedShop || shops.find((s) => s.id === shopId);
   const shopName = shop ? shop.name : 'Unknown Shop';
+  const remainingDueAfter = shop ? Math.max(0, Number(shop.previousDue) || 0) : 0;
 
   const nowIso = new Date().toISOString();
   const record: DueCollectionRecord = {
@@ -1648,6 +1672,7 @@ export function recordDuePayment(shopId: string, amount: number, paymentMethod: 
     date: nowIso,
     updatedAt: nowIso,
     paymentMethod,
+    remainingDueAfter,
     notes,
   };
   unblockDeletedEntityId('dueCollections', record.id);
@@ -1655,8 +1680,6 @@ export function recordDuePayment(shopId: string, amount: number, paymentMethod: 
   const collections = getDueCollections();
   collections.unshift(record);
   saveDueCollections(collections);
-
-  updateShopDue(shopId, -amount);
 
   return record;
 }
@@ -1667,12 +1690,17 @@ export function calculateDailyMetrics(): DailyMetrics {
   const products = getProducts();
   const todayStr = getLocalDateISO();
 
-  const todayOrders = orders.filter((o) => o.orderDate.startsWith(todayStr));
+  const todayOrders = orders.filter(
+    (o) => o.deliveryStatus !== 'CANCELLED' && toLocalDateISO(o.orderDate) === todayStr
+  );
   const uniqueShops = new Set(todayOrders.map((o) => o.shopId)).size;
 
-  const totalSalesToday = todayOrders.reduce((sum, o) => sum + o.netTotal, 0);
-  const cashCollectedToday = todayOrders.reduce((sum, o) => sum + o.paidAmount, 0);
-  const dueToday = todayOrders.reduce((sum, o) => sum + o.dueAmount, 0);
+  const totalSalesToday = todayOrders.reduce(
+    (sum, o) => sum + Math.max(0, (Number(o.netTotal) || 0) - (Number(o.returnAmount) || 0)),
+    0
+  );
+  const cashCollectedToday = todayOrders.reduce((sum, o) => sum + (Number(o.paidAmount) || 0), 0);
+  const dueToday = todayOrders.reduce((sum, o) => sum + (Number(o.dueAmount) || 0), 0);
 
   const lowStockCount = products.filter((p) => p.stock <= p.minStockAlert).length;
   const pendingSyncCount = orders.filter((o) => !o.syncedWithSheets).length;
@@ -1982,6 +2010,7 @@ export function resetAllShopDuesLocal(): Shop[] {
   const shops = getShops().map((s) => ({
     ...s,
     previousDue: 0,
+    dueResetAt: nowIso,
     updatedAt: nowIso,
     _isOfflinePending: isOffline,
   }));
@@ -1994,7 +2023,7 @@ export function resetShopDueLocal(shopId: string): Shop[] {
   const isOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
   const shops = getShops().map((s) => {
     if (s.id === shopId) {
-      return { ...s, previousDue: 0, updatedAt: nowIso, _isOfflinePending: isOffline };
+      return { ...s, previousDue: 0, dueResetAt: nowIso, updatedAt: nowIso, _isOfflinePending: isOffline };
     }
     return s;
   });
@@ -2008,7 +2037,7 @@ export function resetBatchShopDuesLocal(shopIds: string[]): Shop[] {
   const isOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
   const shops = getShops().map((s) => {
     if (idSet.has(s.id)) {
-      return { ...s, previousDue: 0, updatedAt: nowIso, _isOfflinePending: isOffline };
+      return { ...s, previousDue: 0, dueResetAt: nowIso, updatedAt: nowIso, _isOfflinePending: isOffline };
     }
     return s;
   });

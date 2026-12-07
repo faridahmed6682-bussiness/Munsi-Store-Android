@@ -35,6 +35,62 @@ export function createCachedTileLayer(
 
       const url = this.getTileUrl(coords);
 
+      const buildFallbackUrl = () => {
+        if (!fallbackUrl) return null;
+        const sub = ['a', 'b', 'c'][Math.abs(coords.x + coords.y) % 3];
+        return fallbackUrl
+          .replace('{z}', String(coords.z))
+          .replace('{x}', String(coords.x))
+          .replace('{y}', String(coords.y))
+          .replace('{s}', sub);
+      };
+
+      const loadFallbackTile = (cache?: Cache) => {
+        const fb = buildFallbackUrl();
+        if (!fb) {
+          done(new Error('Tile load error'), tile);
+          return;
+        }
+        if (!cache) {
+          handleImageLoad(fb, false, true);
+          return;
+        }
+        cache
+          .match(fb)
+          .then((cachedFb) => {
+            if (cachedFb) {
+              return cachedFb
+                .blob()
+                .then((blob) => {
+                  const objectUrl = URL.createObjectURL(blob);
+                  handleImageLoad(objectUrl, true, true);
+                })
+                .catch(() => {
+                  handleImageLoad(fb, false, true);
+                });
+            }
+            return fetch(fb, { mode: 'cors' })
+              .then((res) => {
+                if (!res.ok) {
+                  throw new Error(`Fallback tile fetch returned HTTP ${res.status}`);
+                }
+                const clone = res.clone();
+                cache.put(fb, clone).catch(() => {});
+                return res.blob();
+              })
+              .then((blob) => {
+                const objectUrl = URL.createObjectURL(blob);
+                handleImageLoad(objectUrl, true, true);
+              })
+              .catch(() => {
+                handleImageLoad(fb, false, true);
+              });
+          })
+          .catch(() => {
+            handleImageLoad(fb, false, true);
+          });
+      };
+
       const handleImageLoad = (src: string, isObjectUrl = false, isFallbackAttempt = false) => {
         if (isFallbackAttempt && !isObjectUrl) {
           tile.removeAttribute('crossOrigin');
@@ -52,13 +108,14 @@ export function createCachedTileLayer(
             URL.revokeObjectURL(src);
           }
           if (fallbackUrl && !isFallbackAttempt) {
-            const sub = ['a', 'b', 'c'][Math.abs(coords.x + coords.y) % 3];
-            const fb = fallbackUrl
-              .replace('{z}', String(coords.z))
-              .replace('{x}', String(coords.x))
-              .replace('{y}', String(coords.y))
-              .replace('{s}', sub);
-            handleImageLoad(fb, false, true);
+            if (enableTileCaching && typeof window !== 'undefined' && 'caches' in window) {
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => loadFallbackTile(cache))
+                .catch(() => loadFallbackTile());
+            } else {
+              loadFallbackTile();
+            }
           } else {
             done(new Error('Tile load error'), tile);
           }
@@ -103,15 +160,9 @@ export function createCachedTileLayer(
                 handleImageLoad(objectUrl, true);
               })
               .catch(() => {
-                // If MapTiler fetch failed (e.g. 403 or network offline), fallback gracefully
+                // If MapTiler fetch failed (e.g. 403 or network offline), fallback gracefully & cache OSM tile
                 if (fallbackUrl) {
-                  const sub = ['a', 'b', 'c'][Math.abs(coords.x + coords.y) % 3];
-                  const fb = fallbackUrl
-                    .replace('{z}', String(coords.z))
-                    .replace('{x}', String(coords.x))
-                    .replace('{y}', String(coords.y))
-                    .replace('{s}', sub);
-                  handleImageLoad(fb, false, true);
+                  loadFallbackTile(cache);
                 } else {
                   handleImageLoad(url, false);
                 }

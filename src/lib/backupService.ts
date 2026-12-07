@@ -15,7 +15,7 @@ import {
   getKeyValFromIndexedDB,
   isIndexedDBSupported,
 } from './indexedDb';
-import { parseBanglaNumber, getLocalDateISO } from './storage';
+import { parseBanglaNumber, getLocalDateISO, openExternalLinkSafe } from './storage';
 import * as XLSX from 'xlsx';
 
 export interface FullBackupData {
@@ -513,7 +513,7 @@ export async function sendBackupToGmail(
   if (isMobile) {
     window.location.href = mailtoUri;
   } else {
-    window.open(gmailWebComposeUrl, '_blank');
+    openExternalLinkSafe(gmailWebComposeUrl);
   }
 
   return {

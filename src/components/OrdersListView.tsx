@@ -33,7 +33,7 @@ import {
   Copy
 } from 'lucide-react';
 import { Order, Shop, PaymentMethod, DueCollectionRecord, DailyExpenseRecord, Product, Supplier, ReturnedOrderItem } from '../types';
-import { getBusinessInfo, getProducts, parseBanglaNumber, getLocalDateISO } from '../lib/storage';
+import { getBusinessInfo, getProducts, parseBanglaNumber, getLocalDateISO, toLocalDateISO, normalizeBanglaDigits, openExternalLinkSafe } from '../lib/storage';
 import {
   OrderPrintMode,
   PrintOrientation,
@@ -63,7 +63,8 @@ interface OrdersListViewProps {
     notes?: string,
     returnAmount?: number,
     returnReason?: string,
-    returnedItems?: ReturnedOrderItem[]
+    returnedItems?: ReturnedOrderItem[],
+    settlementChannel?: PaymentMethod
   ) => void;
   onDeleteOrder?: (orderId: string) => void;
   isAdmin?: boolean;
@@ -118,6 +119,8 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
   };
   const sendOrderToWhatsApp = (order: Order) => {
     const biz = getBusinessInfo();
+    const returnAmt = Number(order.returnAmount || 0);
+    const finalBill = Math.max(0, Number(order.netTotal || 0) - returnAmt);
     const lines = [
       `*${biz.banglaName} - সেলস অর্ডার মেমো*`,
       `মেমো নং: ${order.memoNumber}`,
@@ -133,17 +136,15 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
           `${idx + 1}. ${it.productName} - ${it.quantity} ${it.unit} @ ৳${it.unitPrice} = ৳${it.lineTotal}`
       ),
       `---------------------------------`,
-      `*মোট: ৳${order.netTotal}*`,
+      returnAmt > 0 ? `রিটার্ন/ফেরত বাদ: -৳${returnAmt}` : '',
+      `*মোট বিল: ৳${finalBill}*`,
       `অগ্রিম: ${order.deliveryStatus === 'DELIVERED' ? `৳${order.paidAmount}` : ''}`,
       `বাঁকী: ${order.deliveryStatus === 'DELIVERED' ? `৳${order.dueAmount}` : ''}`,
     ].filter(Boolean);
 
     const text = encodeURIComponent(lines.join('\n'));
     const rawPhone = order.shopPhone || order.customerPhone || '';
-    const banglaToEng = rawPhone.replace(/[০-৯]/g, (d) =>
-      '০১২৩৪৫৬৭৮৯'.indexOf(d).toString()
-    );
-    const digitsOnly = banglaToEng.replace(/[^0-9]/g, '');
+    const digitsOnly = normalizeBanglaDigits(rawPhone).replace(/[^0-9]/g, '');
     const cleanPhone = !digitsOnly
       ? ''
       : digitsOnly.startsWith('880')
@@ -155,7 +156,7 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
     const url = cleanPhone
       ? `https://wa.me/${cleanPhone}?text=${text}`
       : `https://wa.me/?text=${text}`;
-    window.open(url, '_blank');
+    openExternalLinkSafe(url);
   };
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'DELIVERED' | 'CANCELLED'>('ALL');
@@ -203,41 +204,46 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
 
   const [settleReturnedItems, setSettleReturnedItems] = useState<Record<string, SettleItemReturn>>({});
 
+  const syncReturnDerivedFields = (nextMap: Record<string, SettleItemReturn>) => {
+    const totalAmt = Object.values(nextMap).reduce((s: number, x: SettleItemReturn) => s + x.quantity * x.unitPrice, 0);
+    setSettleReturnAmountInput(totalAmt > 0 ? String(totalAmt) : '');
+    const reasonParts = Object.values(nextMap).map(
+      (x: SettleItemReturn) => `${x.productName} ${x.quantity} ${x.unit} (${x.actionNote || 'ফেরত'})`
+    );
+    setSettleReturnReason(reasonParts.join(', '));
+    if (settlingOrder && settleType === 'FULL_CASH') {
+      const nextNet = Math.max(0, settlingOrder.netTotal - Math.min(settlingOrder.netTotal, totalAmt));
+      setSettlePaidInput(String(nextNet));
+    }
+  };
+
   const handleUpdateItemReturn = (
     it: any,
     delta: number,
     defaultNote: 'পরের বার নেব' | 'ড্যামেজ / নষ্ট' | 'অতিরিক্ত / লাগবে না' | 'অন্যান্য' = 'পরের বার নেব'
   ) => {
     const k = it.productId || it.productName;
-    setSettleReturnedItems((prev) => {
-      const current: SettleItemReturn = prev[k] || {
-        productId: it.productId,
-        productName: it.productName,
-        unit: it.unit,
-        quantity: 0,
-        unitPrice: it.unitPrice,
-        actionNote: defaultNote,
+    const current: SettleItemReturn = settleReturnedItems[k] || {
+      productId: it.productId,
+      productName: it.productName,
+      unit: it.unit,
+      quantity: 0,
+      unitPrice: it.unitPrice,
+      actionNote: defaultNote,
+    };
+    const nextQty = Math.max(0, Math.min(it.quantity, current.quantity + delta));
+    const nextMap: Record<string, SettleItemReturn> = { ...settleReturnedItems };
+    if (nextQty === 0) {
+      delete nextMap[k];
+    } else {
+      nextMap[k] = {
+        ...current,
+        quantity: nextQty,
+        actionNote: current.actionNote || defaultNote,
       };
-      const nextQty = Math.max(0, Math.min(it.quantity, current.quantity + delta));
-      const nextMap: Record<string, SettleItemReturn> = { ...prev };
-      if (nextQty === 0) {
-        delete nextMap[k];
-      } else {
-        nextMap[k] = {
-          ...current,
-          quantity: nextQty,
-          actionNote: current.actionNote || defaultNote,
-        };
-      }
-
-      const totalAmt = Object.values(nextMap).reduce((s: number, x: SettleItemReturn) => s + x.quantity * x.unitPrice, 0);
-      setSettleReturnAmountInput(totalAmt > 0 ? String(totalAmt) : '');
-      const reasonParts = Object.values(nextMap).map(
-        (x: SettleItemReturn) => `${x.productName} ${x.quantity} ${x.unit} (${x.actionNote || 'ফেরত'})`
-      );
-      setSettleReturnReason(reasonParts.join(', '));
-      return nextMap;
-    });
+    }
+    setSettleReturnedItems(nextMap);
+    syncReturnDerivedFields(nextMap);
   };
 
   const handleSetItemReturnNote = (
@@ -245,32 +251,24 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
     actionNote: 'পরের বার নেব' | 'ড্যামেজ / নষ্ট' | 'অতিরিক্ত / লাগবে না' | 'অন্যান্য'
   ) => {
     const k = it.productId || it.productName;
-    setSettleReturnedItems((prev) => {
-      const current: SettleItemReturn = prev[k] || {
-        productId: it.productId,
-        productName: it.productName,
-        unit: it.unit,
-        quantity: 1,
-        unitPrice: it.unitPrice,
+    const current: SettleItemReturn = settleReturnedItems[k] || {
+      productId: it.productId,
+      productName: it.productName,
+      unit: it.unit,
+      quantity: 1,
+      unitPrice: it.unitPrice,
+      actionNote,
+    };
+    const nextMap: Record<string, SettleItemReturn> = {
+      ...settleReturnedItems,
+      [k]: {
+        ...current,
         actionNote,
-      };
-      const nextMap: Record<string, SettleItemReturn> = {
-        ...prev,
-        [k]: {
-          ...current,
-          actionNote,
-          quantity: current.quantity === 0 ? 1 : current.quantity,
-        },
-      };
-
-      const totalAmt = Object.values(nextMap).reduce((s: number, x: SettleItemReturn) => s + x.quantity * x.unitPrice, 0);
-      setSettleReturnAmountInput(totalAmt > 0 ? String(totalAmt) : '');
-      const reasonParts = Object.values(nextMap).map(
-        (x: SettleItemReturn) => `${x.productName} ${x.quantity} ${x.unit} (${x.actionNote || 'ফেরত'})`
-      );
-      setSettleReturnReason(reasonParts.join(', '));
-      return nextMap;
-    });
+        quantity: current.quantity === 0 ? 1 : current.quantity,
+      },
+    };
+    setSettleReturnedItems(nextMap);
+    syncReturnDerivedFields(nextMap);
   };
 
   // Tool #1: DSR Delivery Load Sheet / Chalan Modal State
@@ -310,7 +308,7 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
 
     const existingPayable = Math.max(0, order.netTotal - (order.returnAmount || 0));
 
-    if (order.deliveryStatus === 'DELIVERED') {
+      if (order.deliveryStatus === 'DELIVERED') {
       if (order.dueAmount === 0) {
         setSettleType('FULL_CASH');
         setSettlePaidInput(existingPayable.toString());
@@ -321,7 +319,8 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
         setSettleType('PARTIAL');
         setSettlePaidInput(order.paidAmount.toString());
       }
-      setSettleMethod(order.paymentMethod === 'DUE' || order.paymentMethod === 'PARTIAL' ? 'CASH' : order.paymentMethod);
+      const ch = order.settlementChannel || order.paymentMethod;
+      setSettleMethod(ch === 'DUE' || ch === 'PARTIAL' ? 'CASH' : ch);
     } else {
       setSettleType('FULL_CASH');
       setSettlePaidInput(existingPayable.toString());
@@ -342,19 +341,24 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
   }, [orders]);
 
   const filteredOrders = useMemo(() => {
+    const weekStart = new Date();
+    weekStart.setDate(weekStart.getDate() - 6);
+    weekStart.setHours(0, 0, 0, 0);
+    const weekStartMs = weekStart.getTime();
+
     return orders.filter((order) => {
-      // Time filter
+      const localOrderDay = toLocalDateISO(order.orderDate);
+      // Time filter (strictly local date so 12 AM - 6 AM Bangladesh time never shifts to yesterday)
       if (timeFilter === 'TODAY') {
-        if (!order.orderDate.startsWith(todayStr)) return false;
+        if (localOrderDay !== todayStr) return false;
       } else if (timeFilter === 'YESTERDAY') {
-        if (!order.orderDate.startsWith(yesterdayStr)) return false;
+        if (localOrderDay !== yesterdayStr) return false;
       } else if (timeFilter === 'WEEK') {
         const orderTime = new Date(order.orderDate).getTime();
-        const sevenDaysAgo = Date.now() - 7 * 24 * 3600 * 1000;
-        if (orderTime < sevenDaysAgo) return false;
+        if (isNaN(orderTime) || orderTime < weekStartMs) return false;
       } else if (timeFilter === 'CUSTOM') {
         if (!customDate) return true;
-        if (!order.orderDate.startsWith(customDate)) return false;
+        if (localOrderDay !== customDate) return false;
       }
 
       // Status filter
@@ -362,13 +366,19 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
         return false;
       }
 
-      // Search
+      // Search (supports Bangla & English digits)
       if (searchQuery) {
-        const q = searchQuery.trim().toLowerCase();
-        const matchMemo = (order.memoNumber || '').toLowerCase().includes(q);
-        const matchShop = (order.shopName || '').toLowerCase().includes(q);
-        const matchPhone = (order.shopPhone || order.customerPhone || '').includes(q);
-        const matchRoute = (order.shopRoute || '').toLowerCase().includes(q);
+        const qRaw = searchQuery.trim().toLowerCase();
+        const qNorm = normalizeBanglaDigits(qRaw);
+        const matchMemo =
+          (order.memoNumber || '').toLowerCase().includes(qRaw) ||
+          normalizeBanglaDigits(order.memoNumber || '').toLowerCase().includes(qNorm);
+        const matchShop = (order.shopName || '').toLowerCase().includes(qRaw);
+        const rawPhone = order.shopPhone || order.customerPhone || '';
+        const matchPhone =
+          rawPhone.includes(qRaw) ||
+          normalizeBanglaDigits(rawPhone).includes(qNorm);
+        const matchRoute = (order.shopRoute || '').toLowerCase().includes(qRaw);
         if (!matchMemo && !matchShop && !matchPhone && !matchRoute) return false;
       }
 
@@ -376,16 +386,23 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
     });
   }, [orders, timeFilter, statusFilter, searchQuery, todayStr, yesterdayStr, customDate]);
 
-  // Financial statistics of currently filtered list
+  // Financial statistics of currently filtered list (excludes CANCELLED and deducts returns)
   const metrics = useMemo(() => {
     const count = filteredOrders.length;
-    const totalSales = filteredOrders.reduce((sum, o) => sum + (Number(o?.netTotal) || 0), 0);
-    const totalCash = filteredOrders.reduce((sum, o) => sum + (Number(o?.paidAmount) || 0), 0);
-    const totalDue = filteredOrders.reduce((sum, o) => sum + (Number(o?.dueAmount) || 0), 0);
+    const activeOrders =
+      statusFilter === 'CANCELLED'
+        ? filteredOrders
+        : filteredOrders.filter((o) => o.deliveryStatus !== 'CANCELLED');
+    const totalSales = activeOrders.reduce(
+      (sum, o) => sum + Math.max(0, (Number(o?.netTotal) || 0) - (Number(o?.returnAmount) || 0)),
+      0
+    );
+    const totalCash = activeOrders.reduce((sum, o) => sum + (Number(o?.paidAmount) || 0), 0);
+    const totalDue = activeOrders.reduce((sum, o) => sum + (Number(o?.dueAmount) || 0), 0);
     const pendingSync = filteredOrders.filter((o) => !o.syncedWithSheets).length;
 
     return { count, totalSales, totalCash, totalDue, pendingSync };
-  }, [filteredOrders]);
+  }, [filteredOrders, statusFilter]);
 
   // Distinct Routes across orders for Load Sheet
   const orderRoutes = useMemo(() => {
@@ -402,8 +419,8 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
       if (o.deliveryStatus === 'CANCELLED') return false;
       if (loadSheetRoute !== 'ALL' && (o.shopRoute || '').trim() !== loadSheetRoute.trim()) return false;
       if (loadSheetScope === 'PENDING') return o.deliveryStatus === 'PENDING';
-      if (loadSheetScope === 'TODAY') return o.orderDate.startsWith(todayStr);
-      if (loadSheetScope === 'YESTERDAY') return o.orderDate.startsWith(yesterdayStr);
+      if (loadSheetScope === 'TODAY') return toLocalDateISO(o.orderDate) === todayStr;
+      if (loadSheetScope === 'YESTERDAY') return toLocalDateISO(o.orderDate) === yesterdayStr;
       return filteredOrders.some((fo) => fo.id === o.id);
     });
 
@@ -546,15 +563,20 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
 
   // Tool #3: Daily Cash Closing & Expense Summary for cashClosingDate
   const cashClosingSummary = useMemo(() => {
-    const dayOrders = orders.filter((o) => o.orderDate.startsWith(cashClosingDate));
-    const deliveredDayOrders = dayOrders.filter((o) => o.deliveryStatus === 'DELIVERED');
+    // Include orders delivered on cashClosingDate (fixes next-day delivery & UTC midnight shift!)
+    const deliveredDayOrders = orders.filter((o) => {
+      if (o.deliveryStatus !== 'DELIVERED') return false;
+      const settlementDay = toLocalDateISO(o.deliveredAt || o.updatedAt || o.orderDate);
+      return settlementDay === cashClosingDate;
+    });
 
     let orderCashReceived = 0;
     let orderDigitalReceived = 0; // BKASH / NAGAD
     let totalReturnedValue = 0;
 
     deliveredDayOrders.forEach((o) => {
-      if (o.paymentMethod === 'BKASH' || o.paymentMethod === 'NAGAD') {
+      const channel = o.settlementChannel || o.paymentMethod;
+      if (channel === 'BKASH' || channel === 'NAGAD') {
         orderDigitalReceived += o.paidAmount || 0;
       } else {
         orderCashReceived += o.paidAmount || 0;
@@ -562,7 +584,7 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
       totalReturnedValue += o.returnAmount || 0;
     });
 
-    const dayDueCols = dueCollections.filter((c) => c.date.startsWith(cashClosingDate));
+    const dayDueCols = dueCollections.filter((c) => toLocalDateISO(c.date) === cashClosingDate);
     let dueCashReceived = 0;
     let dueDigitalReceived = 0;
     dayDueCols.forEach((c) => {
@@ -573,7 +595,9 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
       }
     });
 
-    const dayExpenses = dailyExpenses.filter((e) => e.date === cashClosingDate);
+    const dayExpenses = dailyExpenses.filter(
+      (e) => e.date === cashClosingDate || toLocalDateISO(e.date || e.createdAt) === cashClosingDate
+    );
     const totalExpenses = dayExpenses.reduce((s, e) => s + (e.amount || 0), 0);
 
     const totalPhysicalCashIn = orderCashReceived + dueCashReceived;
@@ -1228,8 +1252,13 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
                 <div className="flex items-center justify-between md:justify-end gap-3 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-neutral-100">
                   <div className="text-left md:text-right">
                     <p className="text-sm sm:text-base font-extrabold text-neutral-900">
-                      ৳{order.netTotal.toLocaleString()}
+                      ৳{Math.max(0, Number(order.netTotal || 0) - Number(order.returnAmount || 0)).toLocaleString()}
                     </p>
+                    {(order.returnAmount || 0) > 0 && (
+                      <p className="text-[10px] text-neutral-400 line-through">
+                        মূল বিল: ৳{Number(order.netTotal || 0).toLocaleString()}
+                      </p>
+                    )}
                     {isDelivered ? (
                       <p className="text-[11px] text-neutral-500">
                         নগদ জমা: <span className="text-emerald-700 font-bold">৳{order.paidAmount.toLocaleString()}</span> | বাকী:{' '}
@@ -1439,12 +1468,22 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
                 <div className="flex justify-end">
                   <table className="w-64 border-collapse border-2 border-neutral-400 text-sm font-bold">
                     <tbody>
+                      {(order.returnAmount || 0) > 0 && (
+                        <tr className="border-b border-neutral-400">
+                          <td className="border-r border-neutral-400 px-3 py-1.5 bg-rose-50 text-rose-800 text-left w-28 font-bold text-xs">
+                            রিটার্ন বাদ
+                          </td>
+                          <td className="px-3 py-1.5 text-right font-mono text-rose-700 text-xs font-bold">
+                            -৳{Number(order.returnAmount || 0).toLocaleString()}
+                          </td>
+                        </tr>
+                      )}
                       <tr className="border-b border-neutral-400">
                         <td className="border-r border-neutral-400 px-3 py-2 bg-neutral-100 text-neutral-900 text-left w-28 font-bold">
                           মোট বিল
                         </td>
                         <td className="px-3 py-2 text-right font-mono text-neutral-950 text-base sm:text-lg font-black">
-                          ৳{Number(order.netTotal || 0).toLocaleString()}
+                          ৳{Math.max(0, Number(order.netTotal || 0) - Number(order.returnAmount || 0)).toLocaleString()}
                         </td>
                       </tr>
                       <tr className="border-b border-neutral-400">
@@ -1583,6 +1622,9 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
                           setSettleReturnedItems({});
                           setSettleReturnAmountInput('');
                           setSettleReturnReason('');
+                          if (settlingOrder && settleType === 'FULL_CASH') {
+                            setSettlePaidInput(settlingOrder.netTotal.toString());
+                          }
                         }}
                         className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
                       >
@@ -1706,7 +1748,14 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
                         min="0"
                         max={originalOrderGross}
                         value={settleReturnAmountInput}
-                        onChange={(e) => setSettleReturnAmountInput(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSettleReturnAmountInput(val);
+                          if (settlingOrder && settleType === 'FULL_CASH') {
+                            const retVal = Math.min(settlingOrder.netTotal, Math.max(0, parseBanglaNumber(val, 0)));
+                            setSettlePaidInput(String(Math.max(0, settlingOrder.netTotal - retVal)));
+                          }
+                        }}
                         placeholder="৳ ০"
                         className="w-full p-2 rounded-xl border border-rose-300 bg-white font-black text-neutral-900 text-xs focus:ring-2 focus:ring-rose-500 focus:outline-hidden"
                       />
@@ -1885,7 +1934,8 @@ export const OrdersListView: React.FC<OrdersListViewProps> = ({
                           settleNotes,
                           returnDeduction,
                           settleReturnReason.trim(),
-                          returnedList
+                          returnedList,
+                          settleMethod
                         );
                       } else {
                         onUpdateDeliveryStatus(settlingOrder.id, 'DELIVERED');

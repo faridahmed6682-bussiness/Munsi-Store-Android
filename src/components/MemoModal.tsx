@@ -15,7 +15,7 @@ import {
   Send
 } from 'lucide-react';
 import { Order, OrderItem, Product } from '../types';
-import { getBusinessInfo, parseBanglaNumber } from '../lib/storage';
+import { getBusinessInfo, parseBanglaNumber, openExternalLinkSafe } from '../lib/storage';
 import {
   PrintOrientation,
   PrintPaperSize,
@@ -169,7 +169,7 @@ export const MemoModal: React.FC<MemoModalProps> = ({
     const url = cleanPhone
       ? `https://wa.me/${cleanPhone}?text=${text}`
       : `https://wa.me/?text=${text}`;
-    window.open(url, '_blank');
+    openExternalLinkSafe(url);
   };
 
   // Edit Item Handlers
@@ -272,10 +272,14 @@ export const MemoModal: React.FC<MemoModalProps> = ({
     }
     setEditError(null);
 
+    const resolvedChannel =
+      order.settlementChannel && order.settlementChannel !== 'DUE' && order.settlementChannel !== 'PARTIAL'
+        ? order.settlementChannel
+        : 'CASH';
     const nextPaymentMethod = isDeliveredOrder
       ? editedDueAmount === 0
-        ? order.paymentMethod === 'DUE'
-          ? 'CASH'
+        ? order.paymentMethod === 'DUE' || order.paymentMethod === 'PARTIAL'
+          ? resolvedChannel
           : order.paymentMethod
         : parsedEditPaid > 0
         ? 'PARTIAL'
@@ -296,6 +300,10 @@ export const MemoModal: React.FC<MemoModalProps> = ({
       paidAmount: parsedEditPaid,
       dueAmount: editedDueAmount,
       paymentMethod: nextPaymentMethod,
+      settlementChannel:
+        nextPaymentMethod === 'BKASH' || nextPaymentMethod === 'NAGAD' || nextPaymentMethod === 'CASH'
+          ? nextPaymentMethod
+          : order.settlementChannel,
       notes: editNotes.trim(),
       totalOutstandingAfterOrder: (order.previousDueAtBooking || 0) + editedDueAmount,
       syncedWithSheets: false,

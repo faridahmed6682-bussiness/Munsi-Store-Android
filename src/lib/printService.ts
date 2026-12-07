@@ -881,9 +881,13 @@ export function printOrdersBatch(
   }
 
   // Summary Table Mode
-  const totalSales = orders.reduce((s, o) => s + (Number(o.netTotal) || 0), 0);
-  const totalPaid = orders.reduce((s, o) => s + (Number(o.paidAmount) || 0), 0);
-  const totalDue = orders.reduce((s, o) => s + (Number(o.dueAmount) || 0), 0);
+  const activeOrdersForTotals = orders.filter((o) => o.deliveryStatus !== 'CANCELLED');
+  const totalSales = activeOrdersForTotals.reduce(
+    (s, o) => s + Math.max(0, (Number(o.netTotal) || 0) - (Number(o.returnAmount) || 0)),
+    0
+  );
+  const totalPaid = activeOrdersForTotals.reduce((s, o) => s + (Number(o.paidAmount) || 0), 0);
+  const totalDue = activeOrdersForTotals.reduce((s, o) => s + (Number(o.dueAmount) || 0), 0);
 
   const rowsHtml = orders
     .map(
@@ -902,10 +906,11 @@ export function printOrdersBatch(
           o.items.map((it) => `${it.productName} (${it.quantity} ${it.unit})`).join(', ')
         )}</td>
         <td style="padding: 6px; text-align: center; font-size: 11px; font-weight: 700;">${
-          o.deliveryStatus === 'DELIVERED' ? 'ডেলিভার্ড' : 'অপেক্ষমান'
+          o.deliveryStatus === 'DELIVERED' ? 'ডেলিভার্ড' : o.deliveryStatus === 'CANCELLED' ? 'বাতিল' : 'অপেক্ষমান'
         }</td>
-        <td style="padding: 6px; text-align: right; font-weight: 800;">৳${Number(
-          o.netTotal || 0
+        <td style="padding: 6px; text-align: right; font-weight: 800;">৳${Math.max(
+          0,
+          (Number(o.netTotal) || 0) - (Number(o.returnAmount) || 0)
         ).toLocaleString()}</td>
         <td style="padding: 6px; text-align: right; color: #047857; font-weight: 700;">৳${Number(
           o.paidAmount || 0
@@ -1383,8 +1388,12 @@ export function printMasterEverythingReport(data: {
   authorizedEmails: AuthorizedUserEmail[];
 }): void {
   const { orders, products, shops, categories, routes, dailyExpenses, dueCollections } = data;
-  const totalSales = orders.reduce((s, o) => s + (Number(o.netTotal) || 0), 0);
-  const totalCash = orders.reduce((s, o) => s + (Number(o.paidAmount) || 0), 0);
+  const activeOrders = orders.filter((o) => o.deliveryStatus !== 'CANCELLED');
+  const totalSales = activeOrders.reduce(
+    (s, o) => s + Math.max(0, (Number(o.netTotal) || 0) - (Number(o.returnAmount) || 0)),
+    0
+  );
+  const totalCash = activeOrders.reduce((s, o) => s + (Number(o.paidAmount) || 0), 0);
   const totalShopDue = shops.reduce((s, sh) => s + (Number(sh.previousDue) || 0), 0);
   const totalStockVal = products.reduce(
     (s, p) => s + (Number(p.stock) || 0) * (Number(p.unitPrice) || 0),
@@ -1523,8 +1532,9 @@ export function printMasterEverythingReport(data: {
               <td style="padding: 4px 5px; font-weight: 700;">${escapeHtml(o.memoNumber)}</td>
               <td style="padding: 4px 5px;">${escapeHtml(o.shopName)}</td>
               <td style="padding: 4px 5px;">${new Date(o.orderDate).toLocaleDateString('en-GB')}</td>
-              <td style="padding: 4px 5px; text-align: right; font-weight: 700;">৳${Number(
-                o.netTotal || 0
+              <td style="padding: 4px 5px; text-align: right; font-weight: 700;">৳${Math.max(
+                0,
+                (Number(o.netTotal) || 0) - (Number(o.returnAmount) || 0)
               ).toLocaleString()}</td>
               <td style="padding: 4px 5px; text-align: right;">৳${Number(
                 o.paidAmount || 0

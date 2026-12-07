@@ -266,7 +266,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setNewBanglaName(prod.banglaName || '');
     setNewSku(prod.sku || '');
     setNewCategory(prod.category || (categories[0] || 'তেল ও ঘি'));
-    setNewSupplier(prod.supplier || (suppliers[0] || ''));
+    setNewSupplier(prod.supplier || '');
     setShowQuickAddSupplier(false);
     setQuickSupplierName('');
     setNewUnit(prod.unit || 'কার্টুন');
@@ -567,44 +567,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       const kb = Math.max(1, Math.round((compressedDataUrl.length * 0.75) / 1024));
       const targetId = editingProduct?.id || draftProductIdRef.current || `prod-${Date.now()}`;
       draftProductIdRef.current = targetId;
+      pendingImageUploadRef.current = null;
 
-      await saveProductImageToIndexedDB(targetId, compressedDataUrl).catch(() => {});
-
-      // Show preview immediately without blocking
+      // Show preview immediately without mutating IndexedDB/disk until user actually saves
       setNewImageUrl(compressedDataUrl);
       setIsUploadingImage(false);
-      setUploadStatusMsg({ text: `ছবি সফলভাবে অপ্টিমাইজ হয়েছে! সাইজ মাত্র ${kb} KB (ডাটা সাশ্রয়ী)`, isError: false });
-
-      // Non-blocking background cloud upload tracked via ref so Save can await or patch safely
-      const uploadPromise = uploadImageToCloudStorage(compressedDataUrl, 'products', targetId)
-        .then((cloudUrl) => {
-          if (isCloudStorageUrl(cloudUrl)) {
-            if (
-              pendingImageUploadRef.current &&
-              pendingImageUploadRef.current.productId === targetId &&
-              pendingImageUploadRef.current.dataUrl === compressedDataUrl
-            ) {
-              pendingImageUploadRef.current.resolvedUrl = cloudUrl;
-            }
-            if (isAddProductOpenRef.current && draftProductIdRef.current === targetId) {
-              setNewImageUrl((prev) => (prev === compressedDataUrl ? cloudUrl : prev));
-              setUploadStatusMsg({ text: 'ছবি সার্ভারে সফলভাবে আপলোড হয়েছে! (লিংক সংরক্ষিত)', isError: false });
-            } else if (onUpdateProduct) {
-              const latestSaved = getProducts().find((p) => p.id === targetId);
-              if (latestSaved && latestSaved.imageUrl === compressedDataUrl) {
-                onUpdateProduct({ ...latestSaved, imageUrl: cloudUrl });
-              }
-            }
-          }
-          return cloudUrl;
-        })
-        .catch(() => compressedDataUrl);
-
-      pendingImageUploadRef.current = {
-        productId: targetId,
-        dataUrl: compressedDataUrl,
-        promise: uploadPromise,
-      };
+      setUploadStatusMsg({ text: `ছবি সফলভাবে অপ্টিমাইজ হয়েছে! সাইজ মাত্র ${kb} KB (সেভ করতে নিচে সংরক্ষণ বাটনে চাপুন)`, isError: false });
     } catch (err: any) {
       setUploadStatusMsg({ text: err?.message || 'ছবি প্রসেস করতে সমস্যা হয়েছে', isError: true });
       setIsUploadingImage(false);
@@ -632,23 +600,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
     const submittingProdId = editingProduct?.id || draftProductIdRef.current || `prod-${Date.now()}`;
     let finalImageUrl = newImageUrl.trim();
-    const pendingUpload = pendingImageUploadRef.current;
-    if (
-      finalImageUrl.startsWith('data:') &&
-      pendingUpload &&
-      pendingUpload.productId === submittingProdId &&
-      pendingUpload.dataUrl === finalImageUrl
-    ) {
-      if (pendingUpload.resolvedUrl && isCloudStorageUrl(pendingUpload.resolvedUrl)) {
-        finalImageUrl = pendingUpload.resolvedUrl;
-      } else if (typeof navigator === 'undefined' || navigator.onLine) {
-        const uploadedUrl = await Promise.race([
-          pendingUpload.promise.catch(() => ''),
-          new Promise<string>((resolve) => setTimeout(() => resolve(''), 2500)),
-        ]);
-        if (isCloudStorageUrl(uploadedUrl)) {
-          finalImageUrl = uploadedUrl;
-        }
+    if (finalImageUrl.startsWith('data:') && (typeof navigator === 'undefined' || navigator.onLine)) {
+      const uploadedUrl = await Promise.race([
+        uploadImageToCloudStorage(finalImageUrl, 'products', submittingProdId).catch(() => ''),
+        new Promise<string>((resolve) => setTimeout(() => resolve(''), 4000)),
+      ]);
+      if (isCloudStorageUrl(uploadedUrl)) {
+        finalImageUrl = uploadedUrl;
       }
     }
 
@@ -1200,6 +1158,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  isAddProductOpenRef.current = false;
+                  pendingImageUploadRef.current = null;
+                  setConfirmDeleteProductId(null);
                   setIsAddProductOpen(false);
                   setEditingProduct(null);
                 }}
@@ -1511,6 +1472,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          isAddProductOpenRef.current = false;
+                          pendingImageUploadRef.current = null;
                           onDeleteProduct(editingProduct.id);
                           setConfirmDeleteProductId(null);
                           setIsAddProductOpen(false);
@@ -1546,6 +1509,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      isAddProductOpenRef.current = false;
+                      pendingImageUploadRef.current = null;
                       setConfirmDeleteProductId(null);
                       setIsAddProductOpen(false);
                       setEditingProduct(null);

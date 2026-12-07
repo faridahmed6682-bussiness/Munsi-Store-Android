@@ -17,7 +17,6 @@ import {
   Radio,
   Play,
   Pause,
-  Zap,
   Bike,
   Footprints,
   Target,
@@ -29,17 +28,13 @@ import {
   MoveUp,
   List,
   X,
-  ChevronRight,
-  ChevronDown,
-  ChevronUp,
   Maximize2,
   Minimize2,
-  Sparkles,
   HardDrive,
   RefreshCw,
 } from 'lucide-react';
 import { Shop, PaymentMethod, Route } from '../types';
-import { parseBanglaNumber } from '../lib/storage';
+import { parseBanglaNumber, normalizeBanglaDigits, openExternalLinkSafe } from '../lib/storage';
 import {
   createCachedTileLayer,
   getCachedTileCount,
@@ -88,11 +83,50 @@ export interface NavigationTurnStep {
   lng: number;
 }
 
-// Gentle audio chime for turn announcements (disabled per user preference)
-const playTurnChime = () => {};
+// Escape plain text before injecting into Leaflet HTML pin template
+const escapeHtml = (str: string): string =>
+  str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
-// Bengali speech synthesis for turn-by-turn guidance (disabled per user preference)
-const speakInstruction = (_text: string, _isMuted?: boolean) => {};
+// Gentle audio chime (plays only when user explicitly unmutes voice guidance)
+const playTurnChime = (isMuted = true) => {
+  if (isMuted || typeof window === 'undefined') return;
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.18);
+  } catch {
+    // ignore audio block
+  }
+};
+
+// Bengali speech synthesis for turn-by-turn guidance (muted by default; speaks when unmuted)
+const speakInstruction = (text: string, isMuted = true) => {
+  if (isMuted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'bn-BD';
+    utter.rate = 1.0;
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // ignore speech error
+  }
+};
 
 // Maneuver Turn Arrow Icon helper
 const renderManeuverIcon = (modifier: string, className = 'w-7 h-7 text-white') => {
@@ -235,7 +269,11 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   const [selectedRoute, setSelectedRoute] = useState<string>('all');
   const [dueFilter, setDueFilter] = useState<'ALL' | 'DUE' | 'PAID'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [selectedShop, setSelectedShop] = useState<Shop | null>(null);
+  const [selectedShopId, setSelectedShopId] = useState<string | null>(null);
+  const selectedShop = useMemo(
+    () => shops.find((s) => s.id === selectedShopId) || null,
+    [shops, selectedShopId]
+  );
   const [directionDistanceText, setDirectionDistanceText] = useState<string | null>(null);
 
   // Map layer type: MapTiler Outdoor v4 (with Tile Caching) vs Free Satellite vs Street Map
@@ -245,7 +283,9 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   const labelsTileLayerRef = useRef<L.TileLayer | null>(null);
   const routeCoordinatesRef = useRef<[number, number][]>([]);
   const lastNavigatedTargetIdRef = useRef<string | null>(null);
-  const pendingTargetShopRef = useRef<Shop | null>(null);
+  const pendingTargetShopRef = useRef<{ shop: Shop; activateTurnByTurn: boolean } | null>(null);
+  const lastAutoFitRouteRef = useRef<string | null>(null);
+  const hasInitialFitRef = useRef<boolean>(false);
 
   // 2-Second Live Navigation & Direction tracking
   const [isLiveTracking, setIsLiveTracking] = useState<boolean>(true);
@@ -253,10 +293,10 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   const [liveDistanceMeters, setLiveDistanceMeters] = useState<number | null>(null);
   const [liveSpeedKmh, setLiveSpeedKmh] = useState<number>(0);
   const [liveHeadingDeg, setLiveHeadingDeg] = useState<number | null>(null);
-  const [lastTickTime, setLastTickTime] = useState<number>(() => Date.now());
-  const [liveHeartbeat, setLiveHeartbeat] = useState<boolean>(false);
   const liveIntervalRef = useRef<any>(null);
   const watchIdRef = useRef<number | null>(null);
+  const gpsInFlightRef = useRef<boolean>(false);
+  const lastPannedCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
 
   // Turn-by-Turn GPS Navigation Mode (Driver Mode)
   const [isTurnByTurnActive, setIsTurnByTurnActive] = useState<boolean>(false);
@@ -279,6 +319,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   const [isDueModalOpen, setIsDueModalOpen] = useState<boolean>(false);
   const [dueAmount, setDueAmount] = useState<string>('');
   const [dueMethod, setDueMethod] = useState<PaymentMethod>('CASH');
+  const [dueNotes, setDueNotes] = useState<string>('');
   const [dueError, setDueError] = useState<string | null>(null);
 
   // Refs for fresh state inside asynchronous GPS callbacks & timers
@@ -286,6 +327,10 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   autoFollowRef.current = autoFollow;
   const selectedShopRef = useRef<Shop | null>(selectedShop);
   selectedShopRef.current = selectedShop;
+  const userLocationRef = useRef<{ lat: number; lng: number } | null>(userLocation);
+  userLocationRef.current = userLocation;
+  const liveHeadingRef = useRef<number | null>(liveHeadingDeg);
+  liveHeadingRef.current = liveHeadingDeg;
   const isTurnByTurnActiveRef = useRef<boolean>(isTurnByTurnActive);
   isTurnByTurnActiveRef.current = isTurnByTurnActive;
   const turnStepsRef = useRef<NavigationTurnStep[]>(turnSteps);
@@ -309,9 +354,10 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
     return Array.from(set);
   }, [shops, configuredRoutes]);
 
-  // Route + search filtered shops (used both for counts and due filtering)
+  // Route + search filtered shops (with Bangla digit normalization)
   const routeAndSearchMatchedShops = useMemo(() => {
     const q = (searchQuery || '').trim().toLowerCase();
+    const qNorm = normalizeBanglaDigits(q);
     const selRoute = selectedRoute.trim();
     return shops.filter((s) => {
       if (!s) return false;
@@ -322,6 +368,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
         (s.name || '').toLowerCase().includes(q) ||
         (s.ownerName || '').toLowerCase().includes(q) ||
         (s.phone || '').includes(q) ||
+        normalizeBanglaDigits(s.phone || '').includes(qNorm) ||
         (s.address || '').toLowerCase().includes(q) ||
         sRoute.toLowerCase().includes(q);
       return matchRoute && matchSearch;
@@ -352,14 +399,30 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
     });
   }, [routeAndSearchMatchedShops, dueFilter]);
 
+  // Consistent coordinate lookup across markers, lists, and directions
+  const shopCoordsMap = useMemo(() => {
+    const map = new Map<string, { coords: [number, number]; isExact: boolean }>();
+    shops.forEach((s, idx) => {
+      map.set(s.id, {
+        coords: getShopCoordinates(s, idx),
+        isExact: hasValidCoords(s.lat, s.lng),
+      });
+    });
+    return map;
+  }, [shops]);
+
+  const resolveCoordsForShop = (shop: Shop): [number, number] => {
+    return shopCoordsMap.get(shop.id)?.coords || getShopCoordinates(shop, 0);
+  };
+
   // Nearest shops sorted by distance if user location is known
-  // IMPORTANT: Keep all filteredShops (falling back to route center coords if GPS missing) so list count always matches filteredShops.length
   const nearestShops = useMemo(() => {
     if (!userLocation) return [];
     return filteredShops
-      .map((s, idx) => {
-        const isExactGps = hasValidCoords(s.lat, s.lng);
-        const [resolvedLat, resolvedLng] = getShopCoordinates(s, idx);
+      .map((s) => {
+        const entry = shopCoordsMap.get(s.id);
+        const [resolvedLat, resolvedLng] = entry ? entry.coords : getShopCoordinates(s, 0);
+        const isExactGps = entry ? entry.isExact : hasValidCoords(s.lat, s.lng);
         return {
           ...s,
           distanceKm: calculateDistanceKm(userLocation.lat, userLocation.lng, resolvedLat, resolvedLng),
@@ -367,7 +430,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
         };
       })
       .sort((a, b) => a.distanceKm - b.distanceKm);
-  }, [filteredShops, userLocation]);
+  }, [filteredShops, userLocation, shopCoordsMap]);
 
   // Initialize Map
   useEffect(() => {
@@ -516,7 +579,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
     getCachedTileCount().then(setCachedTileCount);
   }, [mapLayerType]);
 
-  // Update Markers when filteredShops change
+  // Update Markers when filteredShops change (preserve zoom unless route changed or initial load)
   useEffect(() => {
     const map = mapInstanceRef.current;
     const layer = markersLayerRef.current;
@@ -526,13 +589,13 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
 
     const bounds: L.LatLngTuple[] = [];
 
-    filteredShops.forEach((shop, idx) => {
-      // Resolve exact or route-based coordinates
-      const [lat, lng] = getShopCoordinates(shop, idx);
+    filteredShops.forEach((shop) => {
+      const entry = shopCoordsMap.get(shop.id);
+      const [lat, lng] = entry ? entry.coords : getShopCoordinates(shop, 0);
+      const isExactGps = entry ? entry.isExact : hasValidCoords(shop.lat, shop.lng);
 
       bounds.push([lat, lng]);
 
-      // Custom HTML Pin Marker based on due amount
       const shopDue = Number(shop.previousDue) || 0;
       const isHighDue = shopDue > 6000;
       const hasDue = shopDue > 0;
@@ -542,8 +605,10 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
           ? `৳${(shopDue / 1000).toFixed(0)}k`
           : `৳${shopDue}`
         : '✓';
-      const safeName = (shop.name || 'দোকান');
-      const shortName = safeName.length > 14 ? `${safeName.slice(0, 14)}...` : safeName;
+      const safeName = shop.name || 'দোকান';
+      const shortName = escapeHtml(safeName.length > 14 ? `${safeName.slice(0, 14)}...` : safeName);
+      const borderStyle = isExactGps ? '2px solid white' : '2px dashed rgba(255,255,255,0.92)';
+      const approxPrefix = isExactGps ? '' : '<span style="opacity:0.85;margin-right:1px;">~</span>';
 
       const customIcon = L.divIcon({
         className: 'custom-shop-pin',
@@ -555,6 +620,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
             flex-direction: column;
             align-items: center;
             cursor: pointer;
+            opacity: ${isExactGps ? '1' : '0.92'};
           ">
             <div style="
               background: ${pinColor};
@@ -564,13 +630,13 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
               padding: 4px 8px;
               border-radius: 12px;
               box-shadow: 0 4px 10px rgba(0,0,0,0.3);
-              border: 2px solid white;
+              border: ${borderStyle};
               white-space: nowrap;
               display: flex;
               align-items: center;
               gap: 4px;
             ">
-              <span>${shortName}</span>
+              <span>${approxPrefix}${shortName}</span>
               <span style="background: rgba(0,0,0,0.25); padding: 1px 4px; border-radius: 6px; font-size: 10px;">${badgeText}</span>
             </div>
             <div style="
@@ -589,104 +655,132 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
       const marker = L.marker([lat, lng], { icon: customIcon });
 
       marker.on('click', () => {
-        setSelectedShop(shop);
+        setSelectedShopId(shop.id);
         map.panTo([lat, lng], { animate: true });
       });
 
       marker.addTo(layer);
     });
 
-    // Auto-fit bounds if we have shop locations, otherwise pan to selected route center
-    if (bounds.length > 0) {
-      map.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
-    } else if (selectedRoute !== 'all') {
-      const routeCoords = getRouteCenterCoords(selectedRoute);
-      map.setView(routeCoords, 14, { animate: true });
+    const routeChanged = lastAutoFitRouteRef.current !== selectedRoute;
+    const shouldAutoFit = (!hasInitialFitRef.current || routeChanged) && !selectedShopRef.current;
+
+    if (shouldAutoFit) {
+      if (bounds.length > 0) {
+        map.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
+        hasInitialFitRef.current = true;
+      } else if (selectedRoute !== 'all') {
+        const routeCoords = getRouteCenterCoords(selectedRoute);
+        map.setView(routeCoords, 14, { animate: true });
+      }
+      lastAutoFitRouteRef.current = selectedRoute;
     }
-  }, [filteredShops, selectedRoute]);
+  }, [filteredShops, selectedRoute, shopCoordsMap]);
 
   const applyUserLocationOnMap = (latitude: number, longitude: number, speedKm = 0, shouldCenter = false) => {
-    setUserLocation({ lat: latitude, lng: longitude });
+    const nextOrigin = { lat: latitude, lng: longitude };
+    userLocationRef.current = nextOrigin;
+    setUserLocation(nextOrigin);
     setLiveSpeedKmh(speedKm);
-    setLastTickTime(Date.now());
-    setLiveHeartbeat((p) => !p);
 
     const map = mapInstanceRef.current;
     if (map && mapContainerRef.current) {
       try {
-        const headingRotation = typeof liveHeadingDeg === 'number' ? liveHeadingDeg : 0;
-        const userIcon = L.divIcon({
-          className: 'user-live-pin',
-          html: `
-            <div style="
-              position: relative;
-              width: 38px;
-              height: 38px;
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              transform: translate(-50%, -50%);
-            ">
-              <div style="
-                position: absolute;
-                inset: -4px;
-                border-radius: 50%;
-                border: 2px solid #10b981;
-                animation: ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
-              "></div>
-              <div style="
-                width: 32px;
-                height: 32px;
-                background: #059669;
-                border: 2.5px solid white;
-                border-radius: 50%;
-                box-shadow: 0 4px 14px rgba(5, 150, 105, 0.7);
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                transform: rotate(${headingRotation}deg);
-                transition: transform 0.4s ease;
-              ">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="white" stroke="white" stroke-width="1.5">
-                  <path d="M12 2L19 21L12 17L5 21L12 2Z" />
-                </svg>
-              </div>
-              ${speedKm > 2 ? `<div style="position: absolute; bottom: -12px; background: #111827; color: #34d399; font-size: 9px; font-weight: 800; padding: 1px 4px; border-radius: 4px; white-space: nowrap; border: 1px solid #059669;">${speedKm} km/h</div>` : ''}
-            </div>
-          `,
-          iconSize: [38, 38],
-          iconAnchor: [19, 19],
-        });
+        const headingRotation = typeof liveHeadingRef.current === 'number' ? liveHeadingRef.current : 0;
 
         if (userMarkerRef.current) {
           userMarkerRef.current.setLatLng([latitude, longitude]);
-          userMarkerRef.current.setIcon(userIcon);
+          const markerEl = userMarkerRef.current.getElement();
+          if (markerEl) {
+            const rotator = markerEl.querySelector('.user-arrow-rotator') as HTMLElement | null;
+            if (rotator) {
+              rotator.style.transform = `rotate(${headingRotation}deg)`;
+            }
+            const speedPill = markerEl.querySelector('.user-speed-pill') as HTMLElement | null;
+            if (speedPill) {
+              if (speedKm > 2) {
+                speedPill.textContent = `${speedKm} km/h`;
+                speedPill.style.display = 'block';
+              } else {
+                speedPill.style.display = 'none';
+              }
+            }
+          }
         } else {
+          const userIcon = L.divIcon({
+            className: 'user-live-pin',
+            html: `
+              <div style="
+                position: relative;
+                width: 38px;
+                height: 38px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                transform: translate(-50%, -50%);
+              ">
+                <div style="
+                  position: absolute;
+                  inset: -4px;
+                  border-radius: 50%;
+                  border: 2px solid #10b981;
+                  animation: ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+                "></div>
+                <div class="user-arrow-rotator" style="
+                  width: 32px;
+                  height: 32px;
+                  background: #059669;
+                  border: 2.5px solid white;
+                  border-radius: 50%;
+                  box-shadow: 0 4px 14px rgba(5, 150, 105, 0.7);
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  transform: rotate(${headingRotation}deg);
+                  transition: transform 0.4s ease;
+                ">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="white" stroke="white" stroke-width="1.5">
+                    <path d="M12 2L19 21L12 17L5 21L12 2Z" />
+                  </svg>
+                </div>
+                <div class="user-speed-pill" style="display: ${speedKm > 2 ? 'block' : 'none'}; position: absolute; bottom: -12px; background: #111827; color: #34d399; font-size: 9px; font-weight: 800; padding: 1px 4px; border-radius: 4px; white-space: nowrap; border: 1px solid #059669;">${speedKm} km/h</div>
+              </div>
+            `,
+            iconSize: [38, 38],
+            iconAnchor: [19, 19],
+          });
+
           const marker = L.marker([latitude, longitude], { icon: userIcon }).addTo(map);
           marker.bindPopup('<b>আপনার বর্তমান অবস্থান (Live GPS)</b>');
           userMarkerRef.current = marker;
         }
 
-        if (shouldCenter || (autoFollowRef.current && selectedShopRef.current)) {
+        const prevPan = lastPannedCoordsRef.current;
+        const movedMeters = prevPan
+          ? calculateDistanceKm(prevPan.lat, prevPan.lng, latitude, longitude) * 1000
+          : 999;
+
+        if (shouldCenter || (autoFollowRef.current && selectedShopRef.current && movedMeters >= 8)) {
           map.panTo([latitude, longitude], { animate: true });
+          lastPannedCoordsRef.current = nextOrigin;
         }
-      } catch (err) {
+      } catch {
         // Silently skip if map is currently detaching
       }
     }
 
-    // Auto-launch turn-by-turn navigation as soon as pending shop receives first GPS fix
+    // Auto-launch turn-by-turn navigation as soon as pending shop receives first GPS fix (passes nextOrigin to avoid stale closure)
     if (pendingTargetShopRef.current) {
-      const shopToNav = pendingTargetShopRef.current;
+      const pending = pendingTargetShopRef.current;
       pendingTargetShopRef.current = null;
-      const [fLat, fLng] = getShopCoordinates(shopToNav, 0);
-      drawDirectionRoute({ ...shopToNav, lat: fLat, lng: fLng }, true);
+      const [fLat, fLng] = resolveCoordsForShop(pending.shop);
+      drawDirectionRoute({ ...pending.shop, lat: fLat, lng: fLng }, pending.activateTurnByTurn, nextOrigin);
     }
 
-    // Auto-update live distance and direction polyline if a shop is currently active!
+    // Auto-update live distance and direction polyline if a shop is currently active
     const currentSelectedShop = selectedShopRef.current;
     if (currentSelectedShop) {
-      const [sLat, sLng] = getShopCoordinates(currentSelectedShop, 0);
+      const [sLat, sLng] = resolveCoordsForShop(currentSelectedShop);
       const distKm = calculateDistanceKm(latitude, longitude, sLat, sLng);
       const meters = Math.round(distKm * 1000);
       setLiveDistanceMeters(meters);
@@ -694,7 +788,15 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
       setDirectionDistanceText(text);
 
       const bearing = calculateBearingDegrees(latitude, longitude, sLat, sLng);
+      liveHeadingRef.current = bearing;
       setLiveHeadingDeg(bearing);
+
+      // Update arrow rotation immediately with fresh bearing
+      const markerEl = userMarkerRef.current?.getElement();
+      const rotator = markerEl?.querySelector('.user-arrow-rotator') as HTMLElement | null;
+      if (rotator) {
+        rotator.style.transform = `rotate(${bearing}deg)`;
+      }
 
       // Turn-by-Turn Maneuver Step Progress & Speech Guidance
       const activeSteps = turnStepsRef.current;
@@ -708,7 +810,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
           if (stepDistM <= 40 && activeStepIdx < activeSteps.length - 1) {
             const nextIdx = activeStepIdx + 1;
             setCurrentStepIndex(nextIdx);
-            playTurnChime();
+            playTurnChime(isVoiceMutedRef.current);
             speakInstruction(activeSteps[nextIdx].instruction, isVoiceMutedRef.current);
           }
         }
@@ -717,7 +819,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
       // Arrival Announcement (< 35 meters)
       if (meters <= 35 && !hasAnnouncedArrivalRef.current) {
         hasAnnouncedArrivalRef.current = true;
-        playTurnChime();
+        playTurnChime(isVoiceMutedRef.current);
         speakInstruction(`অভিনন্দন! আপনি ${currentSelectedShop.name}-এ পৌঁছে গেছেন।`, isVoiceMutedRef.current);
       }
 
@@ -738,7 +840,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
     }
   };
 
-  // 2-Second Live Navigation & Direction GPS Update Engine
+  // 2-Second Live Navigation & Direction GPS Update Engine (with in-flight guard & visibility pause)
   useEffect(() => {
     if (!isLiveTracking) {
       if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
@@ -749,13 +851,19 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
         clearInterval(liveIntervalRef.current);
         liveIntervalRef.current = null;
       }
+      gpsInFlightRef.current = false;
       return;
     }
 
     const fetchGpsTick = (highAcc = true) => {
       if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (gpsInFlightRef.current) return;
+
+      gpsInFlightRef.current = true;
       navigator.geolocation.getCurrentPosition(
         (pos) => {
+          gpsInFlightRef.current = false;
           const spd = pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : 0;
           applyUserLocationOnMap(pos.coords.latitude, pos.coords.longitude, spd);
         },
@@ -763,9 +871,12 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
           // Low accuracy retry on timeout
           navigator.geolocation?.getCurrentPosition(
             (pos2) => {
+              gpsInFlightRef.current = false;
               applyUserLocationOnMap(pos2.coords.latitude, pos2.coords.longitude);
             },
-            () => {},
+            () => {
+              gpsInFlightRef.current = false;
+            },
             { enableHighAccuracy: false, timeout: 3500, maximumAge: 10000 }
           );
         },
@@ -775,6 +886,15 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
 
     // Immediate initial ping
     fetchGpsTick(true);
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        fetchGpsTick(true);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     // Watch position for OS-level movement updates
     if (typeof navigator !== 'undefined' && navigator.geolocation) {
@@ -792,12 +912,15 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
       }
     }
 
-    // 2-Second Interval: guaranteed update every 2000 milliseconds
+    // 2-Second Interval: guaranteed update every 2000 milliseconds while foregrounded
     liveIntervalRef.current = setInterval(() => {
       fetchGpsTick(true);
     }, 2000);
 
     return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchIdRef.current);
         watchIdRef.current = null;
@@ -806,6 +929,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
         clearInterval(liveIntervalRef.current);
         liveIntervalRef.current = null;
       }
+      gpsInFlightRef.current = false;
     };
   }, [isLiveTracking, selectedShop?.id]);
 
@@ -875,10 +999,8 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
 
       if (onUpdateShopCoordinates) {
         onUpdateShopCoordinates(shopId, preciseLat, preciseLng);
-        setSelectedShop((prev) =>
-          prev && prev.id === shopId ? { ...prev, lat: preciseLat, lng: preciseLng } : prev
-        );
-        setUserLocation({ lat: preciseLat, lng: preciseLng });
+        setSelectedShopId(shopId);
+        applyUserLocationOnMap(preciseLat, preciseLng, 0, true);
         if (mapInstanceRef.current) {
           mapInstanceRef.current.setView([preciseLat, preciseLng], 17);
         }
@@ -918,36 +1040,36 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   useEffect(() => {
     if (targetShopId) {
       if (lastNavigatedTargetIdRef.current === targetShopId) return;
-      lastNavigatedTargetIdRef.current = targetShopId;
 
       const found = shops.find((s) => s.id === targetShopId);
       if (found) {
+        lastNavigatedTargetIdRef.current = targetShopId;
         if (selectedRoute !== 'all' && found.routeArea !== selectedRoute) {
           setSelectedRoute('all');
         }
-        setSelectedShop(found);
-        setIsBottomCardMinimized(true); // Auto-minimize card so turn-by-turn navigation is clearly visible on mobile!
-        const [fLat, fLng] = getShopCoordinates(found, 0);
+        setSelectedShopId(found.id);
+        setIsBottomCardMinimized(true);
+        const [fLat, fLng] = resolveCoordsForShop(found);
 
         if (mapInstanceRef.current) {
           mapInstanceRef.current.setView([fLat, fLng], 16, { animate: true });
         }
 
-        if (userLocation) {
-          const dist = calculateDistanceKm(userLocation.lat, userLocation.lng, fLat, fLng);
+        const currentOrigin = userLocationRef.current;
+        if (currentOrigin) {
+          const dist = calculateDistanceKm(currentOrigin.lat, currentOrigin.lng, fLat, fLng);
           const text = dist < 1 ? `${Math.round(dist * 1000)} মিটার` : `${dist.toFixed(2)} কিমি`;
           setDirectionDistanceText(text);
-          drawDirectionRoute({ ...found, lat: fLat, lng: fLng }, true);
+          drawDirectionRoute({ ...found, lat: fLat, lng: fLng }, true, currentOrigin);
         } else {
-          // Immediately queue shop and trigger device GPS location
-          pendingTargetShopRef.current = found;
+          pendingTargetShopRef.current = { shop: found, activateTurnByTurn: true };
           handleLocateMe();
         }
       }
     } else {
       lastNavigatedTargetIdRef.current = null;
     }
-  }, [targetShopId, shops, userLocation]);
+  }, [targetShopId, shops]);
 
   // Fetch real road route & turn-by-turn steps from free OSRM service or intelligent fallback
   const fetchRoadRouteAndSteps = async (
@@ -1054,15 +1176,19 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   };
 
   // Draw visual navigation polyline on map and start Turn-by-Turn GPS navigation
-  const drawDirectionRoute = async (shop: Shop, activateTurnByTurn = true) => {
+  const drawDirectionRoute = async (
+    shop: Shop,
+    activateTurnByTurn = true,
+    coordsOverride?: { lat: number; lng: number }
+  ) => {
     if (!mapInstanceRef.current) return;
     const map = mapInstanceRef.current;
 
-    setIsLiveTracking(true); // Automatically ensure 2-second live GPS tracking is active
-    setAutoFollow(true); // Automatically lock camera to user's movement for live turn-by-turn tracking
+    setIsLiveTracking(true);
+    setAutoFollow(true);
     hasAnnouncedArrivalRef.current = false;
 
-    const [sLat, sLng] = getShopCoordinates(shop, 0);
+    const [sLat, sLng] = resolveCoordsForShop(shop);
 
     // Clear previous polyline
     if (routePolylineRef.current) {
@@ -1070,15 +1196,16 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
       routePolylineRef.current = null;
     }
 
-    if (!userLocation) {
-      pendingTargetShopRef.current = shop;
+    const origin = coordsOverride || userLocationRef.current;
+    if (!origin) {
+      pendingTargetShopRef.current = { shop, activateTurnByTurn };
       handleLocateMe();
       return;
     }
 
     const { coordinates, steps } = await fetchRoadRouteAndSteps(
-      userLocation.lat,
-      userLocation.lng,
+      origin.lat,
+      origin.lng,
       sLat,
       sLng,
       shop.name
@@ -1091,7 +1218,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
 
     try {
       const polyline = L.polyline(coordinates, {
-        color: '#059669', // Emerald/green turn-by-turn road route
+        color: '#059669',
         weight: 6,
         opacity: 0.9,
         lineCap: 'round',
@@ -1109,23 +1236,24 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
 
     if (activateTurnByTurn) {
       setIsTurnByTurnActive(true);
-      setIsBottomCardMinimized(true); // Auto-minimize shop card to ensure turn-by-turn navigation is clearly visible on mobile!
-      playTurnChime();
+      setIsBottomCardMinimized(true);
+      playTurnChime(isVoiceMutedRef.current);
       if (steps.length > 0) {
-        speakInstruction(`যাত্রা শুরু করুন। ${steps[0].instruction}`, isVoiceMuted);
+        speakInstruction(`যাত্রা শুরু করুন। ${steps[0].instruction}`, isVoiceMutedRef.current);
       }
       setTimeout(() => {
         map.invalidateSize();
       }, 150);
     }
 
-    const dist = calculateDistanceKm(userLocation.lat, userLocation.lng, sLat, sLng);
+    const dist = calculateDistanceKm(origin.lat, origin.lng, sLat, sLng);
     const meters = Math.round(dist * 1000);
     setLiveDistanceMeters(meters);
     const text = meters < 1000 ? `${meters} মিটার` : `${dist.toFixed(2)} কিমি`;
     setDirectionDistanceText(text);
 
-    const bearing = calculateBearingDegrees(userLocation.lat, userLocation.lng, sLat, sLng);
+    const bearing = calculateBearingDegrees(origin.lat, origin.lng, sLat, sLng);
+    liveHeadingRef.current = bearing;
     setLiveHeadingDeg(bearing);
   };
 
@@ -1134,7 +1262,8 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
     pendingTargetShopRef.current = null;
     lastNavigatedTargetIdRef.current = null;
     routeCoordinatesRef.current = [];
-    setSelectedShop(null);
+    liveHeadingRef.current = null;
+    setSelectedShopId(null);
     setDirectionDistanceText(null);
     setLiveDistanceMeters(null);
     setLiveHeadingDeg(null);
@@ -1153,58 +1282,51 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
 
   // Focus a specific shop on the map
   const handleFocusShop = (shop: Shop) => {
-    setSelectedShop(shop);
+    setSelectedShopId(shop.id);
     setIsBottomCardMinimized(false);
-    const [sLat, sLng] = getShopCoordinates(shop, 0);
+    const [sLat, sLng] = resolveCoordsForShop(shop);
     if (mapInstanceRef.current) {
       mapInstanceRef.current.setView([sLat, sLng], 16, { animate: true });
     }
-    if (userLocation) {
-      const dist = calculateDistanceKm(userLocation.lat, userLocation.lng, sLat, sLng);
+    const origin = userLocationRef.current;
+    if (origin) {
+      const dist = calculateDistanceKm(origin.lat, origin.lng, sLat, sLng);
       const text = dist < 1 ? `${Math.round(dist * 1000)} মিটার` : `${dist.toFixed(2)} কিমি`;
       setDirectionDistanceText(text);
-      drawDirectionRoute({ ...shop, lat: sLat, lng: sLng });
+      drawDirectionRoute({ ...shop, lat: sLat, lng: sLng }, true, origin);
     }
   };
 
   // Get Safe Google Maps Turn-by-Turn GPS Navigation URL
   const getDirectionsUrl = (shop: Shop) => {
-    const [sLat, sLng] = getShopCoordinates(shop, 0);
+    const [sLat, sLng] = resolveCoordsForShop(shop);
     const originParam = userLocation ? `&origin=${userLocation.lat},${userLocation.lng}` : '';
-    // &dir_action=navigate triggers instant turn-by-turn voice guidance on Google Maps mobile app
     return `https://www.google.com/maps/dir/?api=1&destination=${sLat},${sLng}${originParam}&dir_action=navigate`;
   };
 
-  // Open Google Maps Directions
-  const handleOpenGoogleMapsDirections = (shop: Shop) => {
-    drawDirectionRoute(shop);
-    const url = getDirectionsUrl(shop);
-    const link = document.createElement('a');
-    link.href = url;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
-
-  // Due Collection Submit
+  // Due Collection Submit (validates positive amount and guards against overpayment)
   const handleDueSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedShop) return;
+    const maxDue = Math.max(0, Number(selectedShop.previousDue) || 0);
+    if (maxDue <= 0) {
+      setDueError('এই দোকানের কোনো বকেয়া নেই');
+      return;
+    }
     const amount = parseBanglaNumber(dueAmount, NaN);
     if (isNaN(amount) || amount <= 0) {
       setDueError('সঠিক টাকার অংক লিখুন');
       return;
     }
+    if (amount > maxDue) {
+      setDueError(`সর্বোচ্চ বকেয়া ৳${maxDue.toLocaleString()} এর বেশি আদায় করা যাবে না`);
+      return;
+    }
     setDueError(null);
-    onRecordDuePayment(selectedShop.id, amount, dueMethod);
+    onRecordDuePayment(selectedShop.id, amount, dueMethod, dueNotes.trim() || undefined);
     setIsDueModalOpen(false);
     setDueAmount('');
-    // update locally selected shop due
-    setSelectedShop((prev) =>
-      prev ? { ...prev, previousDue: Math.max(0, (Number(prev.previousDue) || 0) - amount) } : null
-    );
+    setDueNotes('');
   };
 
   return (
@@ -1413,24 +1535,134 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
               )}
             </div>
 
-            {/* Map Legend */}
-            <div className="bg-white/95 backdrop-blur-xs px-2.5 py-1.5 rounded-xl border border-neutral-200 shadow-xs text-[11px] font-bold flex items-center gap-3">
-              <span className="flex items-center gap-1 text-rose-600">
-                <span className="w-2.5 h-2.5 rounded-full bg-rose-600" />
-                বকেয়া শপ
-              </span>
-              <span className="flex items-center gap-1 text-emerald-600">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-600" />
-                পরিশোধিত
-              </span>
-              {userLocation && (
-                <span className="flex items-center gap-1 text-blue-600">
-                  <span className="w-2.5 h-2.5 rounded-full bg-blue-600 animate-pulse" />
-                  আপনার অবস্থান
+            {/* Map Legend & Fullscreen Toggle */}
+            <div className="flex items-center gap-1.5">
+              <div className="bg-white/95 backdrop-blur-xs px-2.5 py-1.5 rounded-xl border border-neutral-200 shadow-xs text-[11px] font-bold flex items-center gap-2.5">
+                <span className="flex items-center gap-1 text-rose-600">
+                  <span className="w-2.5 h-2.5 rounded-full bg-rose-600" />
+                  বকেয়া
                 </span>
-              )}
+                <span className="flex items-center gap-1 text-emerald-600">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-600" />
+                  পরিশোধিত
+                </span>
+                <span className="text-neutral-500 text-[10px]" title="যেসব দোকানে GPS সেট করা হয়নি সেগুলোতে ~ চিহ্ন থাকে">
+                  ~ আনুমানিক
+                </span>
+                {userLocation && (
+                  <span className="flex items-center gap-1 text-blue-600">
+                    <span className="w-2.5 h-2.5 rounded-full bg-blue-600 animate-pulse" />
+                    আমি
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsFullScreenMap((prev) => !prev)}
+                className="bg-white/95 hover:bg-neutral-100 text-neutral-800 p-2 rounded-xl border border-neutral-200 shadow-xs cursor-pointer transition-colors"
+                title={isFullScreenMap ? 'ফুলস্ক্রিন বন্ধ করুন' : 'ম্যাপ বড় করে দেখুন (ফুলস্ক্রিন)'}
+              >
+                {isFullScreenMap ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              </button>
             </div>
           </div>
+
+          {/* Turn-by-Turn Driver Navigation HUD (Top-Left when active) */}
+          {selectedShop && isTurnByTurnActive && (
+            <div className="absolute top-3 left-3 z-20 max-w-[285px] sm:max-w-sm animate-in fade-in slide-in-from-top duration-200">
+              <div className="bg-neutral-900/95 backdrop-blur-md text-white rounded-2xl border border-emerald-500/50 shadow-2xl overflow-hidden">
+                <div className="p-2.5 sm:p-3 bg-gradient-to-r from-emerald-800 to-teal-800 flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
+                    {renderManeuverIcon(turnSteps[currentStepIndex]?.modifier || 'straight', 'w-6 h-6 text-white')}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs sm:text-sm font-black text-white leading-snug">
+                      {isRoutingLoading
+                        ? 'সড়ক রুট নির্ণয় হচ্ছে...'
+                        : turnSteps[currentStepIndex]?.instruction || `${selectedShop.name}-এর দিকে এগোন`}
+                    </div>
+                    <div className="text-[10px] text-emerald-200 font-semibold flex items-center gap-1.5 mt-0.5 truncate">
+                      <span>
+                        {turnSteps[currentStepIndex]?.distanceMeters
+                          ? `পরবর্তী ধাপ: ${turnSteps[currentStepIndex].distanceMeters} মি.`
+                          : 'লাইভ নির্দেশনা'}
+                      </span>
+                      {turnSteps[currentStepIndex]?.roadName && (
+                        <>
+                          <span>•</span>
+                          <span className="truncate">{turnSteps[currentStepIndex].roadName}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="px-2.5 py-2 flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-bold bg-neutral-950/90">
+                  <div className="flex items-center gap-1.5 text-emerald-400 font-mono">
+                    <span>
+                      মোট: {liveDistanceMeters !== null
+                        ? liveDistanceMeters < 1000
+                          ? `${liveDistanceMeters} মি.`
+                          : `${(liveDistanceMeters / 1000).toFixed(2)} কিমি`
+                        : directionDistanceText || '...'}
+                    </span>
+                    {liveSpeedKmh > 2 && (
+                      <span className="text-neutral-400">• {liveSpeedKmh} km/h</span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setIsVoiceMuted((prev) => !prev)}
+                      className={`px-2 py-1 rounded-lg flex items-center gap-1 cursor-pointer transition-colors ${
+                        !isVoiceMuted
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                      }`}
+                      title={isVoiceMuted ? 'আওয়াজ চালু করুন' : 'আওয়াজ বন্ধ করুন'}
+                    >
+                      {isVoiceMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                      <span>{isVoiceMuted ? 'মিউট' : 'আওয়াজ'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !autoFollow;
+                        setAutoFollow(next);
+                        if (next && mapInstanceRef.current && userLocation) {
+                          mapInstanceRef.current.setView([userLocation.lat, userLocation.lng], 16, { animate: true });
+                        }
+                      }}
+                      className={`px-2 py-1 rounded-lg flex items-center gap-1 cursor-pointer transition-colors ${
+                        autoFollow
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                      }`}
+                      title="ক্যামেরা অটো-ফলো চালু/বন্ধ"
+                    >
+                      <Target className="w-3 h-3" />
+                      <span>{autoFollow ? 'অটো-লক' : 'লক'}</span>
+                    </button>
+
+                    {turnSteps.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowStepsModal(true)}
+                        className="px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1 cursor-pointer transition-colors"
+                        title="সবগুলো মোড় ও নির্দেশনা তালিকা দেখুন"
+                      >
+                        <List className="w-3 h-3" />
+                        <span>ধাপসমূহ ({turnSteps.length})</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
 
 
@@ -1736,17 +1968,18 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
                 </button>
 
                 {/* 3. Google Maps Directions */}
-                <a
-                  href={getDirectionsUrl(selectedShop)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => drawDirectionRoute(selectedShop)}
+                <button
+                  type="button"
+                  onClick={() => {
+                    drawDirectionRoute(selectedShop);
+                    openExternalLinkSafe(getDirectionsUrl(selectedShop));
+                  }}
                   className="flex items-center justify-center gap-1 py-2 px-1 bg-neutral-900 hover:bg-neutral-800 text-white font-bold rounded-xl text-[11px] shadow-xs transition-colors cursor-pointer active:scale-95"
                   title="গুগল ম্যাপে লাইভ টার্ন-বাই-টার্ন নেভিগেশন খুলুন"
                 >
                   <NavIcon className="w-3.5 h-3.5 text-blue-400 shrink-0" />
                   <span>গুগল নেভিগেশন</span>
-                </a>
+                </button>
 
                 {/* 4. Update Current GPS Location */}
                 {onUpdateShopCoordinates && (
@@ -1839,20 +2072,19 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
                       )}
 
                       <div className="flex items-center gap-2">
-                        <a
-                          href={getDirectionsUrl(shop)}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             drawDirectionRoute(shop);
+                            openExternalLinkSafe(getDirectionsUrl(shop));
                           }}
-                          className="font-bold text-blue-600 hover:text-blue-800 flex items-center gap-0.5"
+                          className="font-bold text-blue-600 hover:text-blue-800 flex items-center gap-0.5 cursor-pointer"
                           title="গুগল ম্যাপে দিকনির্দেশনা দেখুন"
                         >
                           <NavIcon className="w-2.5 h-2.5" />
                           <span>ডিরেকশন</span>
-                        </a>
+                        </button>
 
                         <button
                           onClick={(e) => {
@@ -1928,10 +2160,27 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
                 </select>
               </div>
 
+              <div>
+                <label className="block text-xs font-bold text-neutral-700 mb-1">
+                  মন্তব্য / নোট (ঐচ্ছিক)
+                </label>
+                <input
+                  type="text"
+                  value={dueNotes}
+                  onChange={(e) => setDueNotes(e.target.value)}
+                  placeholder="যেমন: দোকানে উপস্থিত থেকে নেওয়া হয়েছে"
+                  className="w-full text-xs px-3 py-2 border border-neutral-300 rounded-xl focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
               <div className="flex items-center gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setIsDueModalOpen(false)}
+                  onClick={() => {
+                    setIsDueModalOpen(false);
+                    setDueError(null);
+                    setDueNotes('');
+                  }}
                   className="flex-1 py-2 rounded-xl text-xs font-bold text-neutral-600 bg-neutral-100 hover:bg-neutral-200"
                 >
                   বাতিল

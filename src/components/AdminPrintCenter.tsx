@@ -31,7 +31,7 @@ import {
   DueCollectionRecord,
   AuthorizedUserEmail
 } from '../types';
-import { getLocalDateISO } from '../lib/storage';
+import { getLocalDateISO, toLocalDateISO } from '../lib/storage';
 import {
   OrderPrintMode,
   PrintOrientation,
@@ -118,17 +118,19 @@ export const AdminPrintCenter: React.FC<AdminPrintCenterProps> = ({
   // Helper to check if an ISO or YYYY-MM-DD date string matches the active timeFilter
   const matchesDateFilter = (dateStr: string): boolean => {
     if (!dateStr || timeFilter === 'ALL') return true;
-    const prefix = dateStr.split('T')[0];
-    if (timeFilter === 'TODAY') return prefix === todayStr;
-    if (timeFilter === 'YESTERDAY') return prefix === yesterdayStr;
+    const localDay = toLocalDateISO(dateStr);
+    if (!localDay) return false;
+    if (timeFilter === 'TODAY') return localDay === todayStr;
+    if (timeFilter === 'YESTERDAY') return localDay === yesterdayStr;
     if (timeFilter === 'WEEK') {
-      const itemMs = new Date(dateStr).getTime();
-      const sevenDaysAgo = Date.now() - 7 * 24 * 3600 * 1000;
-      return itemMs >= sevenDaysAgo;
+      const start = new Date();
+      start.setDate(start.getDate() - 6);
+      const weekStartStr = getLocalDateISO(start);
+      return localDay >= weekStartStr && localDay <= todayStr;
     }
     if (timeFilter === 'CUSTOM') {
       if (!customDate) return true;
-      return prefix === customDate;
+      return localDay === customDate;
     }
     return true;
   };
@@ -740,7 +742,7 @@ export const AdminPrintCenter: React.FC<AdminPrintCenterProps> = ({
                   filteredOrders,
                   'product_summary',
                   activeFilterSummaryLabel || '(পণ্যের সামারি)',
-                  { orientation: printOrientation, paperSize: printPaperSize }
+                  { orientation: printOrientation, paperSize: printPaperSize, products }
                 )
               }
               disabled={filteredOrders.length === 0}
@@ -757,7 +759,7 @@ export const AdminPrintCenter: React.FC<AdminPrintCenterProps> = ({
                   filteredOrders,
                   'slips',
                   activeFilterSummaryLabel || '(সকল মেমো স্লিপ)',
-                  { orientation: printOrientation, paperSize: printPaperSize }
+                  { orientation: printOrientation, paperSize: printPaperSize, products }
                 )
               }
               disabled={filteredOrders.length === 0}
@@ -774,7 +776,7 @@ export const AdminPrintCenter: React.FC<AdminPrintCenterProps> = ({
                   filteredOrders,
                   'slips_2in1',
                   activeFilterSummaryLabel || `(২টি আলাদা দোকান কপি - ${printPaperSize})`,
-                  { orientation: printOrientation, paperSize: printPaperSize }
+                  { orientation: printOrientation, paperSize: printPaperSize, products }
                 )
               }
               disabled={filteredOrders.length === 0}

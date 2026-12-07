@@ -59,7 +59,8 @@ import {
   DEFAULT_BUSINESS_INFO,
   getCustomerDeliveryAddress,
   saveCustomerDeliveryAddress,
-  normalizeBanglaDigits
+  normalizeBanglaDigits,
+  openExternalLinkSafe
 } from '../lib/storage';
 import { saveCustomerAddressToCloud, googleSignIn, directEmailSignIn, logout } from '../lib/firebase';
 import {
@@ -544,12 +545,12 @@ export const CustomerStoreView: React.FC<CustomerStoreViewProps> = ({
 
   // WhatsApp Product Inquiry
   const handleWhatsAppInquiry = (prod?: Product) => {
-    const rawWa = (activeBizInfo.whatsappNumber || activeBizInfo.hotline || hotline).replace(/[^0-9]/g, '');
+    const rawWa = normalizeBanglaDigits(activeBizInfo.whatsappNumber || activeBizInfo.hotline || hotline).replace(/[^0-9]/g, '');
     const bdPhone = rawWa.startsWith('88') ? rawWa : `88${rawWa}`;
     const text = prod
       ? `আসসালামু আলাইকুম ${activeBizInfo.banglaName || 'সদাই ভাই'}, আমি "${prod.banglaName}" (মূল্য: ৳${getProductPricing(prod).effectivePrice}) পণ্যটি সম্পর্কে জানতে চাই।`
       : `আসসালামু আলাইকুম ${activeBizInfo.banglaName || 'সদাই ভাই'}, আমি অনলাইনে বাজার করা সম্পর্কে জানতে চাচ্ছি।`;
-    window.open(`https://wa.me/${bdPhone}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+    openExternalLinkSafe(`https://wa.me/${bdPhone}?text=${encodeURIComponent(text)}`);
   };
 
   // Submit Customer Order
@@ -665,7 +666,7 @@ export const CustomerStoreView: React.FC<CustomerStoreViewProps> = ({
 
   // Filter customer's orders
   const myOrders = useMemo(() => {
-    const cleanPhone = (savedAddress?.phone || customerPhone).replace(/[-\s]/g, '');
+    const cleanPhone = normalizeBanglaDigits(savedAddress?.phone || customerPhone).replace(/[-\s]/g, '');
     return pastOrders.filter((o) => {
       if (placedOrder && (o.id === placedOrder.id || o.memoNumber === placedOrder.memoNumber)) {
         return true;
@@ -673,7 +674,8 @@ export const CustomerStoreView: React.FC<CustomerStoreViewProps> = ({
       if (currentUser?.uid && (o.bookedByUid === currentUser.uid || o.shopId === currentUser.uid)) {
         return true;
       }
-      if (cleanPhone && (o.shopPhone || o.customerPhone || '').replace(/[-\s]/g, '').includes(cleanPhone)) {
+      const orderPhone = normalizeBanglaDigits(o.shopPhone || o.customerPhone || '').replace(/[-\s]/g, '');
+      if (cleanPhone && orderPhone.includes(cleanPhone)) {
         return true;
       }
       if (!currentUser?.uid && !cleanPhone && o.orderType === 'b2c_customer') {
@@ -691,13 +693,23 @@ export const CustomerStoreView: React.FC<CustomerStoreViewProps> = ({
       return;
     }
     const nextCart: { [id: string]: number } = { ...cart };
-    lastOrd.items.forEach((item) => {
+    const nextWeights: { [id: string]: string } = { ...selectedWeights };
+    (lastOrd.items || []).forEach((item) => {
       const prod = products.find((p) => p.id === item.productId);
       if (prod && prod.stock > 0) {
         nextCart[item.productId] = Math.min(prod.stock, (nextCart[item.productId] || 0) + item.quantity);
+        if (item.unit) {
+          const allowedList = prod.allowedWeights
+            ? prod.allowedWeights.split(',').map((w) => w.trim()).filter(Boolean)
+            : [];
+          if (allowedList.includes(item.unit) || item.unit === prod.unit) {
+            nextWeights[item.productId] = item.unit;
+          }
+        }
       }
     });
     setCart(nextCart);
+    setSelectedWeights(nextWeights);
     navigateToView('cart');
   };
 
