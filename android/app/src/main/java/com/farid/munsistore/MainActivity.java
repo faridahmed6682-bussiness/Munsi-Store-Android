@@ -80,7 +80,7 @@ public class MainActivity extends Activity {
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
                 if (url != null && "appassets.androidplatform.net".equals(url.getHost())) {
-                    return serveAsset(url.getPath());
+                    return serveAsset(url.getPath(), request.getMethod());
                 }
                 return null; // Firebase / Google / maps etc. go to the network unchanged.
             }
@@ -175,6 +175,30 @@ public class MainActivity extends Activity {
             }
         });
 
+        // Excel/report exports: hand downloads to the system.
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            try {
+                if (url.startsWith("data:") || url.startsWith("blob:")) {
+                    // Blob/data exports are generated in-page; open externally
+                    // is not possible, so notify via a JS-free fallback: reload
+                    // is avoided and the user keeps the in-app preview.
+                    android.widget.Toast.makeText(this,
+                            "Export তৈরি — শেয়ার/প্রিন্ট অপশন ব্যবহার করুন",
+                            android.widget.Toast.LENGTH_LONG).show();
+                } else {
+                    android.app.DownloadManager.Request req =
+                            new android.app.DownloadManager.Request(Uri.parse(url));
+                    req.setNotificationVisibility(
+                            android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(
+                            android.os.Environment.DIRECTORY_DOWNLOADS,
+                            android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType));
+                    ((android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(req);
+                }
+            } catch (Exception ignored) {
+            }
+        });
+
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
         } else {
@@ -182,11 +206,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private WebResourceResponse serveAsset(String path) {
+    private WebResourceResponse serveAsset(String path, String method) {
         if (path == null || path.equals("/")) path = "/index.html";
 
-        // Mirror vercel.json: /api/db/mirror -> seed file; other /api -> 404.
-        if (path.equals("/api/db/mirror")) {
+        // Mirror vercel.json: GET /api/db/mirror -> seed file; writes and
+        // other /api -> 404 so the app never thinks a server save succeeded.
+        if (path.equals("/api/db/mirror") && "GET".equalsIgnoreCase(method)) {
             return assetResponse("www/database_seed_mirror.json", "application/json");
         }
         if (path.startsWith("/api/")) {
