@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
     private static final int PERMISSION_REQUEST = 1002;
 
     private WebView webView;
+    private WebView popupView;
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingPermissionRequest;
     private String pendingGeolocationOrigin;
@@ -155,6 +156,7 @@ public class MainActivity extends Activity {
                                           boolean isUserGesture, Message resultMsg) {
                 // Google sign-in / external popups open in a child WebView.
                 WebView child = new WebView(MainActivity.this);
+                popupView = child;
                 child.getSettings().setJavaScriptEnabled(true);
                 child.getSettings().setDomStorageEnabled(true);
                 CookieManager.getInstance().setAcceptThirdPartyCookies(child, true);
@@ -163,6 +165,8 @@ public class MainActivity extends Activity {
                     @Override
                     public void onCloseWindow(WebView window) {
                         ((ViewGroup) webView.getParent()).removeView(window);
+                        if (popupView == window) popupView = null;
+                        window.destroy();
                     }
                 });
                 child.setLayoutParams(new FrameLayout.LayoutParams(
@@ -178,13 +182,18 @@ public class MainActivity extends Activity {
         // Excel/report exports: hand downloads to the system.
         webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
             try {
-                if (url.startsWith("data:") || url.startsWith("blob:")) {
-                    // Blob/data exports are generated in-page; open externally
-                    // is not possible, so notify via a JS-free fallback: reload
-                    // is avoided and the user keeps the in-app preview.
-                    android.widget.Toast.makeText(this,
-                            "Export তৈরি — শেয়ার/প্রিন্ট অপশন ব্যবহার করুন",
-                            android.widget.Toast.LENGTH_LONG).show();
+                if (url.startsWith("blob:") || url.startsWith("data:")) {
+                    // Fetch the blob in-page and hand base64 to the native bridge.
+                    String name = android.webkit.URLUtil.guessFileName(
+                            url, contentDisposition, mimeType);
+                    String js = "(async()=>{try{const r=await fetch("
+                            + org.json.JSONObject.quote(url)
+                            + ");const b=await r.blob();const rd=new FileReader();"
+                            + "rd.onloadend=()=>AndroidBridge.saveBase64("
+                            + org.json.JSONObject.quote(name) + ","
+                            + org.json.JSONObject.quote(mimeType == null ? "application/octet-stream" : mimeType)
+                            + ",rd.result.split(',')[1]);rd.readAsDataURL(b);}catch(e){}})()";
+                    webView.evaluateJavascript(js, null);
                 } else {
                     android.app.DownloadManager.Request req =
                             new android.app.DownloadManager.Request(Uri.parse(url));
@@ -198,6 +207,29 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
         });
+
+        webView.addJavascriptInterface(new Object() {
+            @android.webkit.JavascriptInterface
+            public void saveBase64(String name, String mime, String base64) {
+                try {
+                    byte[] data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
+                    android.content.ContentValues values = new android.content.ContentValues();
+                    values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
+                    values.put(android.provider.MediaStore.Downloads.MIME_TYPE, mime);
+                    Uri uri = getContentResolver().insert(
+                            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri != null) {
+                        try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+                            out.write(data);
+                        }
+                        runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this,
+                                "Downloads-এ সেভ হয়েছে: " + name,
+                                android.widget.Toast.LENGTH_LONG).show());
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }, "AndroidBridge");
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
@@ -313,7 +345,15 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (webView.canGoBack()) {
+        if (popupView != null) {
+            if (popupView.canGoBack()) {
+                popupView.goBack();
+            } else {
+                ((ViewGroup) webView.getParent()).removeView(popupView);
+                popupView.destroy();
+                popupView = null;
+            }
+        } else if (webView.canGoBack()) {
             webView.goBack();
         } else {
             super.onBackPressed();
