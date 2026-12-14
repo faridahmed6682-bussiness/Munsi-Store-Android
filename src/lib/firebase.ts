@@ -119,21 +119,10 @@ try {
 export const db = firestoreDb;
 export const auth = getAuth(app);
 
-// Android Google tokens belong to munsi-store-a72bb; shop data stays in the
-// web Firebase project. Verify native credential in its own project, then
-// sync profile/role to shop Firestore.
+// Single Firebase project (munsi-store-a72bb) for Android + shop data.
 export function getNativeAndroidAuth() {
   if (typeof window === 'undefined' || !(window as any).AndroidBridge?.googleSignIn) return null;
-  const existing = getApps().find((a) => a.name === 'munsi-native-auth');
-  const nativeApp = existing || initializeApp({
-    apiKey: (googleServices.client.find((c) => c.client_info.android_client_info.package_name === 'com.farid.munsistore') || googleServices.client[0]).api_key[0].current_key,
-    authDomain: `${googleServices.project_info.project_id}.firebaseapp.com`,
-    projectId: googleServices.project_info.project_id,
-    storageBucket: googleServices.project_info.storage_bucket,
-    messagingSenderId: googleServices.project_info.project_number,
-    appId: (googleServices.client.find((c) => c.client_info.android_client_info.package_name === 'com.farid.munsistore') || googleServices.client[0]).client_info.mobilesdk_app_id,
-  }, 'munsi-native-auth');
-  return getAuth(nativeApp);
+  return auth;
 }
 export const storage = getStorage(app);
 
@@ -3345,7 +3334,13 @@ export async function deleteAllStaffAuthorizedEmailsFromCloud(emails: string[]) 
 /**
  * Flush all pending offline mutations (Add, Update, Delete) to Firebase Firestore and Server Mirror
  */
-export async function flushOfflinePendingActionsToFirebase(): Promise<number> {
+let flushInFlight: Promise<number> | null = null;
+export function flushOfflinePendingActionsToFirebase(): Promise<number> {
+  if (flushInFlight) return flushInFlight;
+  flushInFlight = flushOfflinePendingActionsInner().finally(() => { flushInFlight = null; });
+  return flushInFlight;
+}
+async function flushOfflinePendingActionsInner(): Promise<number> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
   const actions = getPendingOfflineActions();
   if (!actions || actions.length === 0) return 0;
@@ -4028,7 +4023,7 @@ export interface FirebaseCloudInspectResult {
 
 export async function fetchFirebaseCloudInspection(): Promise<FirebaseCloudInspectResult> {
   const cfg = firebaseConfig as any;
-  const projectId = cfg.projectId || 'munsi-store';
+  const projectId = cfg.projectId || 'munsi-store-a72bb';
   const databaseId = cfg.firestoreDatabaseId || 'ai-studio-shoporderbookeri-a050f7ec-14f6-48a4-a13f-2a1a58a6df8b';
   const nowIso = new Date().toISOString();
 

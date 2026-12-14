@@ -1,12 +1,12 @@
 {
-  "projectId": "munsi-store",
-  "appId": "1:568646225139:web:44c5095e438863d8fb7b86",
-  "apiKey": "AIzaSyCc8vUJdYT2BBPZaI4ylIy61mWT5MvBZNI",
-  "authDomain": "munsi-store.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-shoporderbookeri-a050f7ec-14f6-48a4-a13f-2a1a58a6df8b",
-  "storageBucket": "munsi-store.firebasestorage.app",
-  "messagingSenderId": "568646225139",
+  "projectId": "munsi-store-a72bb",
+  "appId": "1:90144245357:android:f8f81cf1235975e76d2164",
+  "apiKey": "AIzaSyBMFAndYtmBSOy9sMWOR3HBd2bsjg-LNBo",
+  "authDomain": "munsi-store-a72bb.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "munsi-store-a72bb.firebasestorage.app",
+  "messagingSenderId": "90144245357",
   "measurementId": "",
-  "oAuthClientId": "568646225139-h2dgf1boasggiidh175qkogh9a64oc2f.apps.googleusercontent.com",
+  "oAuthClientId": "90144245357-ah0rh2n7gfvo06a2pb1lngqmhci0p7na.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

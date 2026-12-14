@@ -258,6 +258,7 @@ export default function App() {
   // Toast / Notification
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'info' | 'error' } | null>(null);
   const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idbHydratedRef = React.useRef(false);
 
   // Memo Modal
   const [selectedMemoOrder, setSelectedMemoOrder] = useState<Order | null>(null);
@@ -373,7 +374,8 @@ export default function App() {
       setActiveSimulatedRole('customer');
     }
 
-    // High-capacity offline background sync into browser IndexedDB
+    // Never clear-write IndexedDB before hydration reads it (offline wipe).
+    if (!idbHydratedRef.current) return;
     syncAppDataToIndexedDB({
       products: prods,
       shops: shps,
@@ -678,6 +680,7 @@ export default function App() {
       // 2. Primary IndexedDB hydration MUST complete before mirror sync or Firestore snapshots run
       try {
         const hydrated = await initializeStorageFromIndexedDB();
+        idbHydratedRef.current = true;
         if (isDisposed) return;
         setProducts([...hydrated.products]);
         setShops([...hydrated.shops]);
@@ -689,6 +692,7 @@ export default function App() {
         setDailyExpenses([...hydrated.dailyExpenses]);
         reloadData();
       } catch (err) {
+        idbHydratedRef.current = true;
         console.warn('Initial IndexedDB hydration error:', err);
       }
 

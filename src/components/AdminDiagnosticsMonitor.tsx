@@ -830,7 +830,7 @@ export const AdminDiagnosticsMonitor: React.FC<AdminDiagnosticsMonitorProps> = (
                   )}
                 </button>
                 <a
-                  href="https://console.firebase.google.com/project/munsi-store/storage"
+                  href="https://console.firebase.google.com/project/munsi-store-a72bb/storage"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="block text-center text-[10px] text-emerald-700 hover:text-emerald-900 font-bold hover:underline"

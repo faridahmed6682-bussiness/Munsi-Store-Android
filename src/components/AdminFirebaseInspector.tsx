@@ -340,7 +340,7 @@ export const AdminFirebaseInspector: React.FC<AdminFirebaseInspectorProps> = ({
   }, [effectiveProducts]);
 
   const firebaseConsoleUrl =
-    'https://console.firebase.google.com/project/munsi-store/firestore/databases/ai-studio-shoporderbookeri-a050f7ec-14f6-48a4-a13f-2a1a58a6df8b/data';
+    'https://console.firebase.google.com/project/munsi-store-a72bb/firestore/databases/(default)/data';
 
   // Collection metadata definition
   const collectionCards = [
@@ -536,7 +536,7 @@ export const AdminFirebaseInspector: React.FC<AdminFirebaseInspectorProps> = ({
               Firestore Database ID
             </div>
             <div className="font-mono font-bold text-emerald-300 text-[11px] truncate mt-0.5">
-              ai-studio-shoporderbookeri-a050f7ec-14f6-48a4-a13f-2a1a58a6df8b
+              (default)
             </div>
           </div>
 
