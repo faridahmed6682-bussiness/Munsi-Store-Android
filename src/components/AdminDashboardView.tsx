@@ -3045,7 +3045,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-neutral-200">
                   {authorizedEmails.map((auth) => {
-                    const isMainAdmin = auth.email.toLowerCase().trim() === 'foridahmed6682@gmail.com' || auth.email.toLowerCase().trim() === 'ahmedmdforid39@gmail.com';
+                    const isMainAdmin = ['faridahmed6682@gmail.com','foridahmed6682@gmail.com'].includes(auth.email.toLowerCase().trim()) || auth.email.toLowerCase().trim() === 'ahmedmdforid39@gmail.com';
                     return (
                       <tr
                         key={auth.id || auth.email}
@@ -3178,7 +3178,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   </thead>
                   <tbody className="divide-y divide-neutral-200">
                     {firebaseUsers.map((u) => {
-                      const isMainAdmin = (u.email && (u.email.toLowerCase().trim() === 'foridahmed6682@gmail.com' || u.email.toLowerCase().trim() === 'ahmedmdforid39@gmail.com'));
+                      const isMainAdmin = (u.email && (['faridahmed6682@gmail.com','foridahmed6682@gmail.com'].includes(u.email.toLowerCase().trim()) || u.email.toLowerCase().trim() === 'ahmedmdforid39@gmail.com'));
                       return (
                         <tr key={u.uid} className="hover:bg-neutral-50/80">
                           <td className="p-3">

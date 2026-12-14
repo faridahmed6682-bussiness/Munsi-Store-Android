@@ -32,6 +32,7 @@ import {
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
+import googleServices from '../../android/app/google-services.json';
 import { AppUser, UserRole, Shop, Product, Order, DueCollectionRecord, Category, AuthorizedUserEmail, Route, BusinessInfo, CustomerDeliveryAddress, DailyExpenseRecord, StaffTargetConfig } from '../types';
 import { compressDataUrlIfNeeded } from './imageUtils';
 import {
@@ -117,6 +118,23 @@ try {
 
 export const db = firestoreDb;
 export const auth = getAuth(app);
+
+// Android Google tokens belong to munsi-store-a72bb; shop data stays in the
+// web Firebase project. Verify native credential in its own project, then
+// sync profile/role to shop Firestore.
+export function getNativeAndroidAuth() {
+  if (typeof window === 'undefined' || !(window as any).AndroidBridge?.googleSignIn) return null;
+  const existing = getApps().find((a) => a.name === 'munsi-native-auth');
+  const nativeApp = existing || initializeApp({
+    apiKey: (googleServices.client.find((c) => c.client_info.android_client_info.package_name === 'com.farid.munsistore') || googleServices.client[0]).api_key[0].current_key,
+    authDomain: `${googleServices.project_info.project_id}.firebaseapp.com`,
+    projectId: googleServices.project_info.project_id,
+    storageBucket: googleServices.project_info.storage_bucket,
+    messagingSenderId: googleServices.project_info.project_number,
+    appId: (googleServices.client.find((c) => c.client_info.android_client_info.package_name === 'com.farid.munsistore') || googleServices.client[0]).client_info.mobilesdk_app_id,
+  }, 'munsi-native-auth');
+  return getAuth(nativeApp);
+}
 export const storage = getStorage(app);
 
 // Silence internal @firebase/firestore WebChannel backoff & quota console.error spam
@@ -1293,15 +1311,20 @@ export async function saveCustomerAddressToCloud(uid: string, address: CustomerD
 export async function signInWithGoogle(): Promise<{ user: User; isNewUser: boolean; role: UserRole }> {
   const bridge = (window as any).AndroidBridge;
   if (bridge?.googleSignIn) {
+    await signOut(auth).catch(() => {});
     const idToken = await new Promise<string>((resolve) => {
-      const timer = setTimeout(() => resolve(''), 120000);
-      window.addEventListener('munsi-google-token', (e: any) => {
-        clearTimeout(timer); resolve(String(e.detail || ''));
-      }, { once: true });
+      const onToken = (e: any) => { clearTimeout(timer); resolve(String(e.detail || '')); };
+      const timer = setTimeout(() => {
+        window.removeEventListener('munsi-google-token', onToken);
+        resolve('');
+      }, 120000);
+      window.addEventListener('munsi-google-token', onToken, { once: true });
       bridge.googleSignIn();
     });
     if (!idToken) throw new Error('Google sign-in cancelled');
-    const result = await signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+    const nativeAuth = getNativeAndroidAuth();
+    if (!nativeAuth) throw new Error('Google sign-in unavailable');
+    const result = await signInWithCredential(nativeAuth, GoogleAuthProvider.credential(idToken));
     const appUser = await syncUserProfileToCloud(result.user);
     return { user: result.user, isNewUser: false, role: appUser.role };
   }
@@ -1318,6 +1341,11 @@ export async function signInWithWorkspaceGoogle(): Promise<{
   accessToken: string | null;
   role: UserRole;
 }> {
+  if (typeof window !== 'undefined' && (window as any).AndroidBridge?.googleSignIn) {
+    const native = await signInWithGoogle();
+    const appUser = (await fetchUserProfile(native.user.uid).catch(() => null)) || await syncUserProfileToCloud(native.user);
+    return { user: native.user, appUser, accessToken: null, role: appUser.role };
+  }
   const result = await signInWithPopup(auth, provider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const accessToken = credential?.accessToken || null;
@@ -1329,7 +1357,8 @@ export async function signInWithWorkspaceGoogle(): Promise<{
 
 // 3. User Sign Out
 export async function logOut(): Promise<void> {
-  await signOut(auth);
+  const nativeAuth = getNativeAndroidAuth();
+  await Promise.allSettled([signOut(auth), ...(nativeAuth ? [signOut(nativeAuth)] : [])]);
 }
 export const logout = logOut;
 
@@ -1337,7 +1366,7 @@ export const logout = logOut;
 export function isMainSuperAdmin(email?: string | null): boolean {
   if (!email) return false;
   const e = email.toLowerCase().trim();
-  return e === 'foridahmed6682@gmail.com' || e === 'ahmedmdforid39@gmail.com';
+  return e === 'faridahmed6682@gmail.com' || e === 'foridahmed6682@gmail.com' || e === 'ahmedmdforid39@gmail.com';
 }
 
 // Unified Google Sign-in helper returning User, AppUser, and accessToken
@@ -1418,7 +1447,16 @@ export async function directEmailSignIn(
 
 // 4. Auth State Observer
 export function onAuthChanged(callback: (user: User | null) => void) {
-  return onAuthStateChanged(auth, callback);
+  const nativeAuth = getNativeAndroidAuth();
+  if (!nativeAuth) return onAuthStateChanged(auth, callback);
+  let primaryUser: User | null = null;
+  let nativeUser: User | null = null;
+  let primaryReady = false;
+  let nativeReady = false;
+  const emit = () => { if (primaryReady && nativeReady) callback(primaryUser || nativeUser); };
+  const unsubPrimary = onAuthStateChanged(auth, (user) => { primaryUser = user; primaryReady = true; emit(); });
+  const unsubNative = onAuthStateChanged(nativeAuth, (user) => { nativeUser = user; nativeReady = true; emit(); });
+  return () => { unsubPrimary(); unsubNative(); };
 }
 
 // 5. Fetch User Profile

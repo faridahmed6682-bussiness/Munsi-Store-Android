@@ -2047,7 +2047,7 @@ export function resetBatchShopDuesLocal(shopIds: string[]): Shop[] {
 
 export function deleteAllStaffAuthorizedEmailsLocal(): string[] {
   const current = getAuthorizedEmails();
-  const superAdmins = new Set(['foridahmed6682@gmail.com', 'ahmedmdforid39@gmail.com']);
+  const superAdmins = new Set(['faridahmed6682@gmail.com', 'foridahmed6682@gmail.com', 'ahmedmdforid39@gmail.com']);
   const removedEmails: string[] = [];
   const kept = current.filter((item) => {
     const emailClean = (item.email || '').toLowerCase().trim();
