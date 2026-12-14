@@ -68,7 +68,14 @@ export function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+export function nativeBridge(): any {
+  return typeof window !== 'undefined' ? (window as any).AndroidBridge : undefined;
+}
+export function isNativeApp(): boolean {
+  try { return !!nativeBridge()?.isNativeApp?.(); } catch { return false; }
+}
 export function isPushSupported(): boolean {
+  if (isNativeApp()) return true;
   return typeof window !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 }
 
@@ -99,7 +106,9 @@ export async function triggerDeviceNotification(
   url?: string
 ): Promise<boolean> {
   playNotificationSound();
-
+  if (isNativeApp()) {
+    try { nativeBridge().showNotification(title, body, url || '/'); return true; } catch { return false; }
+  }
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return false;
   }
@@ -271,6 +280,12 @@ export async function subscribeToPush(meta?: {
       }
     }
 
+    if (isNativeApp()) { try { nativeBridge().requestNotificationPermission(); } catch {} }
+    let fcmToken = isNativeApp() ? String(nativeBridge().getFcmToken?.() || '') : '';
+    for (let i = 0; isNativeApp() && !fcmToken && i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      fcmToken = String(nativeBridge().getFcmToken?.() || '');
+    }
     const effectiveRole = meta?.role || 'sr';
     const deviceId = getOrCreatePushDeviceId();
 
@@ -304,7 +319,9 @@ export async function subscribeToPush(meta?: {
           doc(db, 'push_subscriptions', docKey),
           {
             deviceId,
-            endpoint: subscription?.endpoint || `realtime://${deviceId}`,
+            endpoint: subscription?.endpoint || (fcmToken ? `fcm://${deviceId}` : `realtime://${deviceId}`),
+            fcmToken,
+            platform: fcmToken ? 'android-fcm' : 'web',
             subscriptionJson: subscription ? JSON.stringify(subscription) : '',
             role: effectiveRole,
             userEmail: meta?.userEmail || '',

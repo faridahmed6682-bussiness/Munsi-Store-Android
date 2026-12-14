@@ -51,6 +51,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Notifications.init(this);
+        if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1003);
+        }
 
         webView = new WebView(this);
         webView.setLayoutParams(new FrameLayout.LayoutParams(
@@ -220,6 +225,79 @@ public class MainActivity extends Activity {
 
         webView.addJavascriptInterface(new Object() {
             @android.webkit.JavascriptInterface
+            public boolean isNativeApp() { return true; }
+            private boolean trustedOrigin() {
+                try { String u = webView.getUrl();
+                    return u != null && u.startsWith("https://appassets.androidplatform.net"); }
+                catch (Exception e) { return false; }
+            }
+            @android.webkit.JavascriptInterface
+            public String getFcmToken() {
+                if (!trustedOrigin()) return "";
+                return getSharedPreferences("munsi", MODE_PRIVATE).getString("fcm_token", "");
+            }
+            @android.webkit.JavascriptInterface
+            public String notificationPermission() {
+                if (android.os.Build.VERSION.SDK_INT < 33) return "granted";
+                return checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED ? "granted" : "default";
+            }
+            @android.webkit.JavascriptInterface
+            public void requestNotificationPermission() {
+                runOnUiThread(() -> {
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1003);
+                    }
+                });
+            }
+            @android.webkit.JavascriptInterface
+            public void showNotification(String title, String body, String url) {
+                if (!trustedOrigin()) return;
+                Notifications.show(MainActivity.this, title, body, url, null);
+            }
+            @android.webkit.JavascriptInterface
+            public void googleSignIn() {
+                if (!trustedOrigin()) return;
+                runOnUiThread(() -> {
+                    try {
+                        com.google.android.libraries.identity.googleid.GetGoogleIdOption opt =
+                            new com.google.android.libraries.identity.googleid.GetGoogleIdOption.Builder()
+                                .setFilterByAuthorizedAccounts(false)
+                                .setServerClientId("90144245357-ah0rh2n7gfvo06a2pb1lngqmhci0p7na.apps.googleusercontent.com")
+                                .build();
+                        androidx.credentials.GetCredentialRequest req =
+                            new androidx.credentials.GetCredentialRequest.Builder()
+                                .addCredentialOption(opt).build();
+                        androidx.credentials.CredentialManager.create(MainActivity.this)
+                            .getCredentialAsync(MainActivity.this, req, null,
+                                java.util.concurrent.Executors.newSingleThreadExecutor(),
+                                new androidx.credentials.CredentialManagerCallback<
+                                    androidx.credentials.GetCredentialResponse,
+                                    androidx.credentials.exceptions.GetCredentialException>() {
+                                    public void onResult(androidx.credentials.GetCredentialResponse r) {
+                                        String token = "";
+                                        try {
+                                            token = com.google.android.libraries.identity.googleid
+                                                .GoogleIdTokenCredential.createFrom(r.getCredential().getData())
+                                                .getIdToken();
+                                        } catch (Exception ignored) {}
+                                        final String t = token;
+                                        runOnUiThread(() -> webView.evaluateJavascript(
+                                            "window.dispatchEvent(new CustomEvent('munsi-google-token',{detail:"
+                                            + org.json.JSONObject.quote(t) + "}))", null));
+                                    }
+                                    public void onError(androidx.credentials.exceptions.GetCredentialException e) {
+                                        runOnUiThread(() -> webView.evaluateJavascript(
+                                            "window.dispatchEvent(new CustomEvent('munsi-google-token',{detail:''}))", null));
+                                    }
+                                });
+                    } catch (Exception e) {
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('munsi-google-token',{detail:''}))", null);
+                    }
+                });
+            }
+            @android.webkit.JavascriptInterface
             public void saveBase64(String name, String mime, String base64) {
                 try {
                     byte[] data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
@@ -244,7 +322,8 @@ public class MainActivity extends Activity {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
         } else {
-            webView.loadUrl(ORIGIN + "/");
+            String open = getIntent() == null ? null : getIntent().getStringExtra("open_url");
+            webView.loadUrl(ORIGIN + (open == null || open.isEmpty() ? "/" : (open.startsWith("/") ? open : "/" + open)));
         }
     }
 
@@ -333,6 +412,7 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 1003) return; // notification permission: nothing pending
         boolean granted = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (pendingGeolocationCallback != null) {
@@ -347,6 +427,16 @@ public class MainActivity extends Activity {
                 pendingPermissionRequest.deny();
             }
             pendingPermissionRequest = null;
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String open = intent == null ? null : intent.getStringExtra("open_url");
+        if (open != null && !open.isEmpty()) {
+            webView.loadUrl(ORIGIN + (open.startsWith("/") ? open : "/" + open));
         }
     }
 

@@ -2,6 +2,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
   signInWithPopup,
+  signInWithCredential,
   GoogleAuthProvider,
   onAuthStateChanged,
   User,
@@ -1290,6 +1291,20 @@ export async function saveCustomerAddressToCloud(uid: string, address: CustomerD
 
 // 1. Google Sign-in for normal login
 export async function signInWithGoogle(): Promise<{ user: User; isNewUser: boolean; role: UserRole }> {
+  const bridge = (window as any).AndroidBridge;
+  if (bridge?.googleSignIn) {
+    const idToken = await new Promise<string>((resolve) => {
+      const timer = setTimeout(() => resolve(''), 120000);
+      window.addEventListener('munsi-google-token', (e: any) => {
+        clearTimeout(timer); resolve(String(e.detail || ''));
+      }, { once: true });
+      bridge.googleSignIn();
+    });
+    if (!idToken) throw new Error('Google sign-in cancelled');
+    const result = await signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+    const appUser = await syncUserProfileToCloud(result.user);
+    return { user: result.user, isNewUser: false, role: appUser.role };
+  }
   const result = await signInWithPopup(auth, provider);
   const firebaseUser = result.user;
   const appUser = await syncUserProfileToCloud(firebaseUser);
