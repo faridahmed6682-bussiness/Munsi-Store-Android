@@ -82,6 +82,11 @@ public class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(false);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                if (url != null && (url.equals(ORIGIN) || url.startsWith(ORIGIN + "/"))) {
+                    view.evaluateJavascript("window.print=function(){try{AndroidBridge.printPage()}catch(e){}};", null);
+                }
+            }
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
@@ -135,7 +140,7 @@ public class MainActivity extends Activity {
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin,
                                                            GeolocationPermissions.Callback callback) {
-                if (!origin.contains("appassets.androidplatform.net")) {
+                if (!"https://appassets.androidplatform.net".equals(origin)) {
                     callback.invoke(origin, false, false);
                 } else if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                         == PackageManager.PERMISSION_GRANTED) {
@@ -155,7 +160,7 @@ public class MainActivity extends Activity {
                 for (String resource : request.getResources()) {
                     if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) needsCamera = true;
                 }
-                if (!request.getOrigin().getHost().contains("appassets.androidplatform.net")) {
+                if (!"appassets.androidplatform.net".equals(request.getOrigin().getHost())) {
                     request.deny();
                 } else if (needsCamera && checkSelfPermission(Manifest.permission.CAMERA)
                         != PackageManager.PERMISSION_GRANTED) {
@@ -175,7 +180,20 @@ public class MainActivity extends Activity {
                 child.getSettings().setJavaScriptEnabled(true);
                 child.getSettings().setDomStorageEnabled(true);
                 CookieManager.getInstance().setAcceptThirdPartyCookies(child, true);
-                child.setWebViewClient(new WebViewClient());
+                child.setWebViewClient(new WebViewClient() {
+                    @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        Uri url = req.getUrl(); if (url == null) return false;
+                        String scheme = url.getScheme(); String host = url.getHost() == null ? "" : url.getHost();
+                        if ("tel".equals(scheme) || "sms".equals(scheme) || "mailto".equals(scheme)
+                                || "geo".equals(scheme) || "whatsapp".equals(scheme)
+                                || host.equals("wa.me") || host.endsWith(".whatsapp.com") || host.equals("whatsapp.com")
+                                || (host.contains("google.") && url.getPath() != null && url.getPath().contains("/maps"))) {
+                            try { startActivity(new Intent(Intent.ACTION_VIEW, url)); } catch (Exception ignored) {}
+                            return true;
+                        }
+                        return false;
+                    }
+                });
                 child.setWebChromeClient(new WebChromeClient() {
                     @Override
                     public void onCloseWindow(WebView window) {
@@ -228,7 +246,7 @@ public class MainActivity extends Activity {
             public boolean isNativeApp() { return true; }
             private boolean trustedOrigin() {
                 try { String u = webView.getUrl();
-                    return u != null && u.startsWith("https://appassets.androidplatform.net"); }
+                    return u != null && (u.equals(ORIGIN) || u.startsWith(ORIGIN + "/")); }
                 catch (Exception e) { return false; }
             }
             @android.webkit.JavascriptInterface
@@ -298,7 +316,18 @@ public class MainActivity extends Activity {
                 });
             }
             @android.webkit.JavascriptInterface
+            public void printPage() {
+                if (!trustedOrigin()) return;
+                runOnUiThread(() -> {
+                    try {
+                        android.print.PrintManager pm = (android.print.PrintManager) getSystemService(PRINT_SERVICE);
+                        pm.print("Munsi Store", webView.createPrintDocumentAdapter("Munsi Store"), null);
+                    } catch (Exception ignored) {}
+                });
+            }
+            @android.webkit.JavascriptInterface
             public void saveBase64(String name, String mime, String base64) {
+                if (!trustedOrigin()) return;
                 try {
                     byte[] data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
                     android.content.ContentValues values = new android.content.ContentValues();

@@ -26,8 +26,11 @@ jobs:
       - name: Install web dependencies
         run: bun install --frozen-lockfile
 
+      - name: Typecheck
+        run: ./node_modules/.bin/tsc --noEmit 2>&1 | tee tsc.log; test ${PIPESTATUS[0]} -eq 0
+
       - name: Build web app (same as website)
-        run: ./node_modules/.bin/vite build
+        run: ./node_modules/.bin/vite build 2>&1 | tee vite.log; test ${PIPESTATUS[0]} -eq 0
 
       - name: Bundle web build into Android assets
         run: |
@@ -53,15 +56,6 @@ jobs:
           VERSION_NAME: 1.0.${{ github.run_number }}
         run: gradle assembleRelease --stacktrace 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0
 
-      - name: Show exact errors in job summary on failure
-        if: failure()
-        run: |
-          {
-            echo "## ❌ Android build failed — exact errors"
-            echo '```'
-            grep -E "error:|FAILED|What went wrong" -A 5 android/build.log | head -100 || tail -100 android/build.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare APK asset
         run: |
@@ -79,3 +73,21 @@ jobs:
             MunsiStore-*.apk
             SHA256SUMS.txt
           generate_release_notes: true
+          fail_on_unmatched_files: true
+
+      - name: Job summary (exact errors on failure)
+        if: always()
+        run: |
+          {
+            echo "## Munsi Store Android — ${{ job.status }}"
+            echo "Commit: ${{ github.sha }} · Version: 1.0.${{ github.run_number }}"
+            if [ "${{ job.status }}" != "success" ]; then
+              echo '```'
+              for f in tsc.log vite.log android/build.log; do
+                if [ -f "$f" ]; then echo "--- $f ---"; grep -E "error:|ERROR|FAILURE:|FAILED|What went wrong|Caused by:|Execution failed|^e: " -B2 -A10 "$f" | head -120; tail -40 "$f"; fi
+              done
+              echo '```'
+            else
+              ls -lh MunsiStore-*.apk; cat SHA256SUMS.txt
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
