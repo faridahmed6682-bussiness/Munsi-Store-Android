@@ -100,7 +100,13 @@ public class MainActivity extends Activity {
                     }
                     return true;
                 }
-                return false; // http(s) stays in-app, same as the website.
+                String host = url.getHost() == null ? "" : url.getHost();
+                if (host.equals("wa.me") || host.endsWith("whatsapp.com")
+                        || host.contains("google.") && url.getPath() != null && url.getPath().contains("/maps")) {
+                    try { startActivity(new Intent(Intent.ACTION_VIEW, url)); } catch (Exception ignored) {}
+                    return true;
+                }
+                return false; // other http(s) stays in-app, same as the website.
             }
         });
 
@@ -124,7 +130,9 @@ public class MainActivity extends Activity {
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin,
                                                            GeolocationPermissions.Callback callback) {
-                if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                if (!origin.contains("appassets.androidplatform.net")) {
+                    callback.invoke(origin, false, false);
+                } else if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                         == PackageManager.PERMISSION_GRANTED) {
                     callback.invoke(origin, true, false);
                 } else {
@@ -142,7 +150,9 @@ public class MainActivity extends Activity {
                 for (String resource : request.getResources()) {
                     if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) needsCamera = true;
                 }
-                if (needsCamera && checkSelfPermission(Manifest.permission.CAMERA)
+                if (!request.getOrigin().getHost().contains("appassets.androidplatform.net")) {
+                    request.deny();
+                } else if (needsCamera && checkSelfPermission(Manifest.permission.CAMERA)
                         != PackageManager.PERMISSION_GRANTED) {
                     pendingPermissionRequest = request;
                     requestPermissions(new String[]{Manifest.permission.CAMERA}, PERMISSION_REQUEST);
@@ -243,9 +253,8 @@ public class MainActivity extends Activity {
 
         // Mirror vercel.json: GET /api/db/mirror -> seed file; writes and
         // other /api -> 404 so the app never thinks a server save succeeded.
-        if (path.equals("/api/db/mirror") && "GET".equalsIgnoreCase(method)) {
-            return assetResponse("www/database_seed_mirror.json", "application/json");
-        }
+        // /api/db/mirror intentionally 404s too: web code then loads the
+        // bundled seed flagged non-live, so local data is never dropped.
         if (path.startsWith("/api/")) {
             byte[] body = "{\"error\":\"not available in app\"}".getBytes(StandardCharsets.UTF_8);
             Map<String, String> headers = new HashMap<>();
@@ -254,6 +263,10 @@ public class MainActivity extends Activity {
                     headers, new ByteArrayInputStream(body));
         }
 
+        if (path.equals("/sw.js") || path.equals("/custom-push-sw.js")) {
+            return new WebResourceResponse("application/javascript", "UTF-8",
+                    new ByteArrayInputStream(new byte[0]));
+        }
         String assetPath = "www" + path;
         WebResourceResponse response = assetResponse(assetPath, mimeType(path));
         if (response != null) return response;
