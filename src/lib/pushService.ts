@@ -145,7 +145,35 @@ export async function triggerDeviceNotification(
   }
 }
 
+let nativeAutoRegistered = false;
+export async function autoRegisterNativeFcm(): Promise<void> {
+  // Native Android FCM (not PWA web-push): save the device token on app
+  // open so push works without the user finding a subscribe button.
+  if (!isNativeApp() || nativeAutoRegistered) return;
+  nativeAutoRegistered = true;
+  try {
+    let fcmToken = String(nativeBridge().getFcmToken?.() || '');
+    for (let i = 0; !fcmToken && i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      fcmToken = String(nativeBridge().getFcmToken?.() || '');
+    }
+    if (!fcmToken || isFirestoreQuotaExhausted()) return;
+    const deviceId = getOrCreatePushDeviceId();
+    await setDoc(doc(db, 'push_subscriptions', deviceId), {
+      deviceId,
+      endpoint: `fcm://${deviceId}`,
+      fcmToken,
+      platform: 'android-fcm',
+      role: localStorage.getItem('munsi_push_role') || 'customer',
+      userAgent: navigator.userAgent,
+      updatedAt: new Date().toISOString(),
+    }, { merge: true });
+    localStorage.setItem('munsi_push_subscribed', 'true');
+  } catch (err) { tripFirestoreQuotaCircuitBreaker(err); }
+}
+
 export async function getPushStatus(): Promise<PushStatus> {
+  void autoRegisterNativeFcm();
   if (typeof window === 'undefined') {
     return {
       supported: false,
