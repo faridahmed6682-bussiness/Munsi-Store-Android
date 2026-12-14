@@ -146,11 +146,31 @@ export async function triggerDeviceNotification(
 }
 
 let nativeAutoRegistered = false;
+let pushGeneration = 0; // bumped on unsubscribe to abort in-flight registers
+const PENDING_DELETE_KEY = 'munsi_push_pending_delete';
+let pendingDeleteInFlight: Promise<void> | null = null;
+function retryPendingNativeDelete(): Promise<void> {
+  if (pendingDeleteInFlight) return pendingDeleteInFlight;
+  if (!isNativeApp() || localStorage.getItem(PENDING_DELETE_KEY) !== 'true') return Promise.resolve();
+  if (isFirestoreQuotaExhausted()) return Promise.resolve();
+  pendingDeleteInFlight = (async () => {
+    try {
+      await deleteDoc(doc(db, 'push_subscriptions', getOrCreatePushDeviceId()));
+      localStorage.removeItem(PENDING_DELETE_KEY);
+    } catch (err) { tripFirestoreQuotaCircuitBreaker(err); }
+    finally { pendingDeleteInFlight = null; }
+  })();
+  return pendingDeleteInFlight;
+}
 export async function autoRegisterNativeFcm(): Promise<void> {
   // Native Android FCM (not PWA web-push): save the device token on app
   // open so push works without the user finding a subscribe button.
-  if (!isNativeApp() || nativeAutoRegistered) return;
+  if (!isNativeApp()) return;
+  await retryPendingNativeDelete();
+  if (nativeAutoRegistered) return;
+  if (localStorage.getItem('munsi_push_subscribed') === 'false') return;
   nativeAutoRegistered = true;
+  const gen = pushGeneration;
   try {
     let fcmToken = String(nativeBridge().getFcmToken?.() || '');
     for (let i = 0; !fcmToken && i < 10; i++) {
@@ -158,22 +178,41 @@ export async function autoRegisterNativeFcm(): Promise<void> {
       fcmToken = String(nativeBridge().getFcmToken?.() || '');
     }
     if (!fcmToken || isFirestoreQuotaExhausted()) return;
+    if (gen !== pushGeneration || localStorage.getItem('munsi_push_subscribed') === 'false') return;
     const deviceId = getOrCreatePushDeviceId();
     await setDoc(doc(db, 'push_subscriptions', deviceId), {
       deviceId,
       endpoint: `fcm://${deviceId}`,
       fcmToken,
       platform: 'android-fcm',
+      subscriptionJson: '',
       role: localStorage.getItem('munsi_push_role') || 'customer',
       userAgent: navigator.userAgent,
       updatedAt: new Date().toISOString(),
     }, { merge: true });
+    if (gen !== pushGeneration || localStorage.getItem('munsi_push_subscribed') === 'false') {
+      // Turned OFF while registering: undo the doc we just wrote.
+      localStorage.setItem(PENDING_DELETE_KEY, 'true');
+      await retryPendingNativeDelete();
+      return;
+    }
     localStorage.setItem('munsi_push_subscribed', 'true');
   } catch (err) { tripFirestoreQuotaCircuitBreaker(err); }
 }
 
 export async function getPushStatus(): Promise<PushStatus> {
   void autoRegisterNativeFcm();
+  if (isNativeApp()) {
+    await retryPendingNativeDelete();
+    const permission = (nativeBridge().notificationPermission?.() || 'default') as NotificationPermission;
+    const explicitlyDisabled = localStorage.getItem('munsi_push_subscribed') === 'false';
+    return {
+      supported: true,
+      permission,
+      subscribed: !explicitlyDisabled && permission === 'granted',
+      subscription: null,
+    };
+  }
   if (typeof window === 'undefined') {
     return {
       supported: false,
@@ -280,6 +319,66 @@ export async function subscribeToPush(meta?: {
   userName?: string;
 }): Promise<{ success: boolean; subscription?: PushSubscription | null; error?: string }> {
   try {
+    if (isNativeApp()) {
+      // Native Android only: OS permission + FCM token. No Web Notification
+      // API, no service worker, no PWA web-push subscription.
+      const gen = pushGeneration;
+      try { nativeBridge().requestNotificationPermission(); } catch {}
+      let permission = String(nativeBridge().notificationPermission?.() || 'default');
+      for (let i = 0; permission !== 'granted' && i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        permission = String(nativeBridge().notificationPermission?.() || 'default');
+      }
+      if (permission !== 'granted') {
+        return { success: false, subscription: null, error: 'নোটিফিকেশন অনুমতি দেওয়া হয়নি। ফোনের Settings থেকে অনুমতি চালু করুন।' };
+      }
+      let fcmToken = String(nativeBridge().getFcmToken?.() || '');
+      for (let i = 0; !fcmToken && i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        fcmToken = String(nativeBridge().getFcmToken?.() || '');
+      }
+      if (!fcmToken) {
+        return { success: false, subscription: null, error: 'নোটিফিকেশন টোকেন পাওয়া যায়নি, আবার চেষ্টা করুন।' };
+      }
+      if (gen !== pushGeneration) return { success: false, subscription: null, error: 'নোটিফিকেশন বন্ধ করা হয়েছে।' };
+      await retryPendingNativeDelete(); // never let a stale OFF delete land after this write
+      if (gen !== pushGeneration) return { success: false, subscription: null, error: 'নোটিফিকেশন বন্ধ করা হয়েছে।' };
+      const effectiveRole = meta?.role || 'customer';
+      const deviceId = getOrCreatePushDeviceId();
+      if (isFirestoreQuotaExhausted()) {
+        return { success: false, subscription: null, error: 'সার্ভারে সংরক্ষণ করা যায়নি, আবার চেষ্টা করুন।' };
+      }
+      try {
+        await setDoc(doc(db, 'push_subscriptions', deviceId), {
+          deviceId,
+          endpoint: `fcm://${deviceId}`,
+          fcmToken,
+          platform: 'android-fcm',
+          subscriptionJson: '',
+          role: effectiveRole,
+          userEmail: meta?.userEmail || '',
+          userName: meta?.userName || '',
+          userAgent: navigator.userAgent,
+          updatedAt: new Date().toISOString(),
+        }, { merge: true });
+      } catch (fsErr) {
+        tripFirestoreQuotaCircuitBreaker(fsErr);
+        return { success: false, subscription: null, error: 'সার্ভারে সংরক্ষণ করা যায়নি, আবার চেষ্টা করুন।' };
+      }
+      if (gen !== pushGeneration) {
+        localStorage.setItem(PENDING_DELETE_KEY, 'true');
+        await retryPendingNativeDelete();
+        return { success: false, subscription: null, error: 'নোটিফিকেশন বন্ধ করা হয়েছে।' };
+      }
+      localStorage.removeItem(PENDING_DELETE_KEY);
+      localStorage.setItem('munsi_push_subscribed', 'true');
+      localStorage.setItem('munsi_push_role', effectiveRole);
+      await triggerDeviceNotification(
+        '🎉 নোটিফিকেশন সফলভাবে চালু হয়েছে!',
+        'মুন্সী স্টোরের সকল নতুন অর্ডার, অফার ও জরুরি বার্তা আপনার ডিভাইসে সাথে সাথে পাবেন।'
+      );
+      return { success: true, subscription: null };
+    }
     // 1. Request Browser Notification Permission if supported
     let permission: NotificationPermission = 'default';
     if (typeof window !== 'undefined' && 'Notification' in window) {
@@ -377,6 +476,9 @@ export async function subscribeToPush(meta?: {
     return { success: true, subscription };
   } catch (error: any) {
     console.error('Push Subscription error:', error);
+    if (isNativeApp()) {
+      return { success: false, subscription: null, error: 'নোটিফিকেশন চালু করা যায়নি, আবার চেষ্টা করুন।' };
+    }
     // Even if an unexpected browser error occurred, enable real-time in-app & Firestore notifications
     localStorage.setItem('munsi_push_subscribed', 'true');
     playNotificationSound();
@@ -400,10 +502,35 @@ export async function syncRoleToPushSubscription(
     return;
   }
 
-  localStorage.setItem('munsi_push_role', role);
-  localStorage.setItem('munsi_push_email', userEmail || '');
-
   try {
+    if (isNativeApp()) {
+      const gen = pushGeneration;
+      if (!isFirestoreQuotaExhausted()) {
+        const deviceId = getOrCreatePushDeviceId();
+        const fcmToken = String(nativeBridge().getFcmToken?.() || '');
+        await setDoc(doc(db, 'push_subscriptions', deviceId), {
+          deviceId,
+          endpoint: `fcm://${deviceId}`,
+          ...(fcmToken ? { fcmToken, platform: 'android-fcm' } : {}),
+          subscriptionJson: '',
+          role,
+          userEmail: userEmail || '',
+          userName: userName || '',
+          updatedAt: new Date().toISOString(),
+        }, { merge: true });
+        if (gen !== pushGeneration || localStorage.getItem('munsi_push_subscribed') === 'false') {
+          // Turned OFF while syncing: undo the doc we just recreated.
+          localStorage.setItem(PENDING_DELETE_KEY, 'true');
+          await retryPendingNativeDelete();
+          return;
+        }
+        localStorage.setItem('munsi_push_role', role);
+        localStorage.setItem('munsi_push_email', userEmail || '');
+      }
+      return;
+    }
+    localStorage.setItem('munsi_push_role', role);
+    localStorage.setItem('munsi_push_email', userEmail || '');
     let subscription: PushSubscription | null = null;
     if (isPushSupported()) {
       const reg = await getOrRegisterServiceWorker().catch(() => null);
@@ -451,6 +578,21 @@ export async function syncRoleToPushSubscription(
 
 export async function unsubscribeFromPush(): Promise<{ success: boolean; error?: string }> {
   try {
+    if (isNativeApp()) {
+      pushGeneration++;
+      let deleted = false;
+      if (!isFirestoreQuotaExhausted()) {
+        try {
+          await deleteDoc(doc(db, 'push_subscriptions', getOrCreatePushDeviceId()));
+          deleted = true;
+        } catch (err) { tripFirestoreQuotaCircuitBreaker(err); }
+      }
+      if (deleted) localStorage.removeItem(PENDING_DELETE_KEY);
+      else localStorage.setItem(PENDING_DELETE_KEY, 'true'); // retried on next status/app open
+      localStorage.setItem('munsi_push_subscribed', 'false');
+      localStorage.removeItem('munsi_push_role');
+      return { success: true };
+    }
     if (isPushSupported()) {
       const registration = await getOrRegisterServiceWorker().catch(() => null);
       const subscription = registration
@@ -509,6 +651,9 @@ export async function sendTestPushNotification(
 
     // 1. Trigger local device notification + sound immediately
     await triggerDeviceNotification(testTitle, testBody, null, '/');
+    if (isNativeApp()) {
+      return { success: true, message: '🎉 টেস্ট নোটিফিকেশন আপনার ডিভাইসে সফলভাবে পাঠানো হয়েছে!', count: 1 };
+    }
 
     // 2. Also send through server WebPush API with Firestore subscriptions synced
     try {

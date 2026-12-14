@@ -30,6 +30,7 @@ import {
   fetchAllFirestorePushSubscriptions,
   triggerDeviceNotification,
   getOrCreatePushDeviceId,
+  isNativeApp,
   PushStatus
 } from '../lib/pushService';
 import { UserRole, Product } from '../types';
@@ -157,7 +158,9 @@ export const PushNotificationManager: React.FC<PushNotificationManagerProps> = (
 
   // Show Notification Permission Popup automatically the FIRST TIME user enters the site
   useEffect(() => {
-    if (isEmbeddedInAdminTab || typeof window === 'undefined') return;
+    // Native Android app: no PWA permission popup — the OS
+    // POST_NOTIFICATIONS prompt (requested by MainActivity) is the only one.
+    if (isNativeApp() || isEmbeddedInAdminTab || typeof window === 'undefined') return;
     const hasSeenFirstEntryPopup = localStorage.getItem(FIRST_ENTRY_POPUP_KEY) === 'true';
 
     if (!hasSeenFirstEntryPopup) {
@@ -195,7 +198,7 @@ export const PushNotificationManager: React.FC<PushNotificationManagerProps> = (
           (target === 'field_team' && (currentRole === 'sr' || currentRole === 'dsr' || currentRole === 'admin'));
 
         if (isRoleMatch) {
-          setIncomingAlert({
+          if (!isNativeApp()) setIncomingAlert({
             id: docId,
             title: data.title,
             body: data.body,
@@ -763,7 +766,7 @@ export const PushNotificationManager: React.FC<PushNotificationManagerProps> = (
   return (
     <>
       {/* 1. FIRST-TIME SITE ENTRY NOTIFICATION PERMISSION POPUP MODAL */}
-      {showPermissionPopup && (
+      {!isNativeApp() && showPermissionPopup && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-neutral-950/70 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-emerald-200 text-center space-y-4 relative overflow-hidden animate-in zoom-in-95 duration-200">
             <button
@@ -831,7 +834,7 @@ export const PushNotificationManager: React.FC<PushNotificationManagerProps> = (
       )}
 
       {/* 2. REAL-TIME INCOMING OFFER / ORDER POPUP (WITH PRODUCT IMAGE & URL) */}
-      {incomingAlert && (
+      {!isNativeApp() && incomingAlert && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-neutral-950/75 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-3xl max-w-md w-full overflow-hidden shadow-2xl border border-emerald-200 animate-in zoom-in-95 duration-200">
             {incomingAlert.image && (
