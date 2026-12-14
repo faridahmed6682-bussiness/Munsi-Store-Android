@@ -27,6 +27,7 @@ import {
   addDoc,
   setLogLevel,
   disableNetwork,
+  enableNetwork,
   writeBatch,
   runTransaction
 } from 'firebase/firestore';
@@ -316,9 +317,14 @@ export function tripFirestoreQuotaCircuitBreaker(error?: unknown, channel: 'read
   }
 }
 
-// Immediately disable Firestore SDK network if quota was already exhausted today
 if (isFirestoreQuotaExhausted()) {
   disableNetwork(db).catch(() => {});
+}
+// Re-enable Firestore network when quota cooldown ends / connectivity returns.
+if (typeof window !== 'undefined') {
+  const reenable = () => { if (!isFirestoreQuotaExhausted()) enableNetwork(db).catch(() => {}); };
+  window.addEventListener('online', reenable);
+  setInterval(reenable, 60000);
 }
 
 // ============================================================================
