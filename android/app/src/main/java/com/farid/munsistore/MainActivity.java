@@ -1,0 +1,318 @@
+package com.farid.munsistore;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Message;
+import android.view.ViewGroup;
+import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * Same-to-same wrapper: the exact React/Vite build (dist/) is bundled in
+ * assets/www and served to the WebView from a local https origin, so the
+ * Firebase backend, routing and UI behave exactly like the website.
+ * Server-only /api/* endpoints mirror the Vercel deployment: the DB mirror
+ * serves the seed file, everything else returns 404 JSON (the web app
+ * already handles that gracefully, as on Vercel static hosting).
+ */
+public class MainActivity extends Activity {
+
+    private static final String ORIGIN = "https://appassets.androidplatform.net";
+    private static final int FILE_CHOOSER_REQUEST = 1001;
+    private static final int PERMISSION_REQUEST = 1002;
+
+    private WebView webView;
+    private ValueCallback<Uri[]> filePathCallback;
+    private PermissionRequest pendingPermissionRequest;
+    private String pendingGeolocationOrigin;
+    private GeolocationPermissions.Callback pendingGeolocationCallback;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        webView = new WebView(this);
+        webView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(webView);
+
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setGeolocationEnabled(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setUserAgentString(settings.getUserAgentString() + " MunsiStoreAndroid/1.0");
+
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+        WebView.setWebContentsDebuggingEnabled(false);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri url = request.getUrl();
+                if (url != null && "appassets.androidplatform.net".equals(url.getHost())) {
+                    return serveAsset(url.getPath());
+                }
+                return null; // Firebase / Google / maps etc. go to the network unchanged.
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri url = request.getUrl();
+                if (url == null) return false;
+                String scheme = url.getScheme();
+                if ("tel".equals(scheme) || "sms".equals(scheme) || "mailto".equals(scheme)
+                        || "geo".equals(scheme) || "intent".equals(scheme)
+                        || "whatsapp".equals(scheme)) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, url));
+                    } catch (Exception ignored) {
+                    }
+                    return true;
+                }
+                return false; // http(s) stays in-app, same as the website.
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                filePathCallback = callback;
+                Intent intent = params.createIntent();
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                try {
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin,
+                                                           GeolocationPermissions.Callback callback) {
+                if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED) {
+                    callback.invoke(origin, true, false);
+                } else {
+                    pendingGeolocationOrigin = origin;
+                    pendingGeolocationCallback = callback;
+                    requestPermissions(new String[]{
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION}, PERMISSION_REQUEST);
+                }
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                boolean needsCamera = false;
+                for (String resource : request.getResources()) {
+                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) needsCamera = true;
+                }
+                if (needsCamera && checkSelfPermission(Manifest.permission.CAMERA)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    pendingPermissionRequest = request;
+                    requestPermissions(new String[]{Manifest.permission.CAMERA}, PERMISSION_REQUEST);
+                } else {
+                    request.grant(request.getResources());
+                }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog,
+                                          boolean isUserGesture, Message resultMsg) {
+                // Google sign-in / external popups open in a child WebView.
+                WebView child = new WebView(MainActivity.this);
+                child.getSettings().setJavaScriptEnabled(true);
+                child.getSettings().setDomStorageEnabled(true);
+                CookieManager.getInstance().setAcceptThirdPartyCookies(child, true);
+                child.setWebViewClient(new WebViewClient());
+                child.setWebChromeClient(new WebChromeClient() {
+                    @Override
+                    public void onCloseWindow(WebView window) {
+                        ((ViewGroup) webView.getParent()).removeView(window);
+                    }
+                });
+                child.setLayoutParams(new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ((ViewGroup) webView.getParent()).addView(child);
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(child);
+                resultMsg.sendToTarget();
+                return true;
+            }
+        });
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState);
+        } else {
+            webView.loadUrl(ORIGIN + "/");
+        }
+    }
+
+    private WebResourceResponse serveAsset(String path) {
+        if (path == null || path.equals("/")) path = "/index.html";
+
+        // Mirror vercel.json: /api/db/mirror -> seed file; other /api -> 404.
+        if (path.equals("/api/db/mirror")) {
+            return assetResponse("www/database_seed_mirror.json", "application/json");
+        }
+        if (path.startsWith("/api/")) {
+            byte[] body = "{\"error\":\"not available in app\"}".getBytes(StandardCharsets.UTF_8);
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Content-Type", "application/json");
+            return new WebResourceResponse("application/json", "UTF-8", 404, "Not Found",
+                    headers, new ByteArrayInputStream(body));
+        }
+
+        String assetPath = "www" + path;
+        WebResourceResponse response = assetResponse(assetPath, mimeType(path));
+        if (response != null) return response;
+
+        // SPA fallback, same as the Vercel rewrite to /index.html.
+        if (!path.contains(".")) {
+            return assetResponse("www/index.html", "text/html");
+        }
+        return null;
+    }
+
+    private WebResourceResponse assetResponse(String assetPath, String mime) {
+        try {
+            InputStream input = getAssets().open(assetPath);
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "no-cache");
+            return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers, input);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private String mimeType(String path) {
+        String p = path.toLowerCase();
+        if (p.endsWith(".html")) return "text/html";
+        if (p.endsWith(".js") || p.endsWith(".mjs")) return "application/javascript";
+        if (p.endsWith(".css")) return "text/css";
+        if (p.endsWith(".json") || p.endsWith(".webmanifest")) return "application/json";
+        if (p.endsWith(".png")) return "image/png";
+        if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+        if (p.endsWith(".webp")) return "image/webp";
+        if (p.endsWith(".svg")) return "image/svg+xml";
+        if (p.endsWith(".ico")) return "image/x-icon";
+        if (p.endsWith(".woff2")) return "font/woff2";
+        if (p.endsWith(".woff")) return "font/woff";
+        if (p.endsWith(".ttf")) return "font/ttf";
+        if (p.endsWith(".mp3")) return "audio/mpeg";
+        if (p.endsWith(".mp4")) return "video/mp4";
+        if (p.endsWith(".txt")) return "text/plain";
+        return "application/octet-stream";
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_CHOOSER_REQUEST && filePathCallback != null) {
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    int count = data.getClipData().getItemCount();
+                    results = new Uri[count];
+                    for (int i = 0; i < count; i++) {
+                        results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                }
+            }
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (pendingGeolocationCallback != null) {
+            pendingGeolocationCallback.invoke(pendingGeolocationOrigin, granted, false);
+            pendingGeolocationCallback = null;
+            pendingGeolocationOrigin = null;
+        }
+        if (pendingPermissionRequest != null) {
+            if (granted) {
+                pendingPermissionRequest.grant(pendingPermissionRequest.getResources());
+            } else {
+                pendingPermissionRequest.deny();
+            }
+            pendingPermissionRequest = null;
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        webView.saveState(outState);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        webView.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        webView.onResume();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (webView != null) {
+            ((ViewGroup) webView.getParent()).removeView(webView);
+            webView.destroy();
+        }
+        super.onDestroy();
+    }
+}

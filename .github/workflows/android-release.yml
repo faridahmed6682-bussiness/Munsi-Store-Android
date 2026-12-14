@@ -1,0 +1,80 @@
+name: Android APK Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install web dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build web app (same as website)
+        run: ./node_modules/.bin/vite build
+
+      - name: Bundle web build into Android assets
+        run: |
+          mkdir -p android/app/src/main/assets/www
+          cp -r dist/. android/app/src/main/assets/www/
+          rm -f android/app/src/main/assets/www/server.cjs android/app/src/main/assets/www/server.cjs.map
+          du -sh android/app/src/main/assets/www
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        run: gradle assembleRelease --stacktrace 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0
+
+      - name: Show exact errors in job summary on failure
+        if: failure()
+        run: |
+          {
+            echo "## ❌ Android build failed — exact errors"
+            echo '```'
+            grep -E "error:|FAILED|What went wrong" -A 5 android/build.log | head -100 || tail -100 android/build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare APK asset
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk "MunsiStore-1.0.${{ github.run_number }}.apk"
+          ls -lh MunsiStore-*.apk
+          sha256sum MunsiStore-*.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Munsi Store v1.0.${{ github.run_number }}
+          files: |
+            MunsiStore-*.apk
+            SHA256SUMS.txt
+          generate_release_notes: true
